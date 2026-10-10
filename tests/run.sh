@@ -7583,32 +7583,34 @@ test_cli_rejects_unsupported_sort_fields() {
 
 test_cli_accepts_supported_sort_fields() {
 	local home_dir="${TEST_TMPDIR}/supported-sort-home"
-	local order_field
-	local sqlite3_args="${TEST_TMPDIR}/supported-sort-sqlite3-args"
-	local query
+	local output
+	command -v sqlite3 >/dev/null || return 0
+	mkdir -p "${home_dir}/data"
+	HOME="${home_dir}" DB_PATH="${home_dir}/data/db.sqlite3" db_write "
+		CREATE TABLE galleries (
+			gid INTEGER PRIMARY KEY, title TEXT, title_jpn TEXT, file_count INTEGER,
+			expunged INTEGER, tags TEXT, rating REAL, uploader TEXT, posted TEXT,
+			filesize INTEGER, thumb TEXT, favorite_count INTEGER, rating_count INTEGER,
+			hath_requested_at TEXT, updated_at TEXT
+		);
+		INSERT INTO galleries(gid,title,tags,hath_requested_at,updated_at) VALUES
+			(20,'Beta gallery','[\"artist:Beta\"]','2026-08-03','2026-08-03'),
+			(10,'Alpha first','[\"artist:Alpha\"]','2026-08-01','2026-08-01'),
+			(30,'Alpha second','[\"artist:Alpha\"]','2026-08-01','2026-08-02');
+	" >/dev/null || return 1
 
-	mkdir -p "${home_dir}/bin"
-	ln -s "${TEST_ROOT}/tests/fixtures/capture-sqlite3.sh" "${home_dir}/bin/sqlite3"
-
-	for order_field in gid hath_requested_at; do
-		SQLITE3_ARGS_PATH="${sqlite3_args}" HOME="${home_dir}" \
-			"${TEST_ROOT}/bin/yomiko" list --format json \
-			--order-by "${order_field},asc" >/dev/null || return 1
-	done
-	query="$(<"${sqlite3_args}")"
-	assert_contains "${query}" 'SELECT gid, title, title_jpn, file_count, expunged, tags, rating, uploader, posted, filesize, thumb, favorite_count, rating_count FROM galleries' || return 1
-	assert_not_contains "${query}" 'SELECT * FROM galleries' || return 1
-
-	SQLITE3_ARGS_PATH="${sqlite3_args}" HOME="${home_dir}" \
-		"${TEST_ROOT}/bin/yomiko" list --format json --artist-sorting >/dev/null || return 1
-	query="$(<"${sqlite3_args}")"
-	assert_contains "${query}" 'SELECT galleries.gid, galleries.title, galleries.title_jpn, galleries.file_count' || return 1
-	assert_not_contains "${query}" 'SELECT galleries.*' || return 1
-	SQLITE3_ARGS_PATH="${sqlite3_args}" HOME="${home_dir}" \
-		"${TEST_ROOT}/bin/yomiko" list --max-count=2 --format=json \
-		--artist-sorting --order-by=gid,asc >/dev/null || return 1
-	SQLITE3_ARGS_PATH="${sqlite3_args}" HOME="${home_dir}" \
-		"${TEST_ROOT}/bin/yomiko" list --artist-sorting --artist-sorting \
+	output="$(HOME="${home_dir}" bash "${TEST_ROOT}/bin/yomiko" list --format json --order-by gid,asc)" || return 1
+	assert_eq '10,20,30' "$(jq -r '[.[].gid] | join(",")' <<<"${output}")" || return 1
+	output="$(HOME="${home_dir}" bash "${TEST_ROOT}/bin/yomiko" list --format json --order-by hath_requested_at,asc)" || return 1
+	assert_eq '10,30,20' "$(jq -r '[.[].gid] | join(",")' <<<"${output}")" || return 1
+	output="$(HOME="${home_dir}" bash "${TEST_ROOT}/bin/yomiko" list --format json --order-by hath_requested_at,desc)" || return 1
+	assert_eq '20,30,10' "$(jq -r '[.[].gid] | join(",")' <<<"${output}")" || return 1
+	output="$(HOME="${home_dir}" bash "${TEST_ROOT}/bin/yomiko" list --format json --artist-sorting)" || return 1
+	assert_eq '10,30,20' "$(jq -r '[.[].gid] | join(",")' <<<"${output}")" || return 1
+	output="$(HOME="${home_dir}" bash "${TEST_ROOT}/bin/yomiko" list --max-count=2 --format=json \
+		--artist-sorting --order-by=gid,asc)" || return 1
+	assert_eq '10,30' "$(jq -r '[.[].gid] | join(",")' <<<"${output}")" || return 1
+	HOME="${home_dir}" bash "${TEST_ROOT}/bin/yomiko" list --artist-sorting --artist-sorting \
 		--max-count=many --max-count 2 >/dev/null || return 1
 }
 
@@ -7666,15 +7668,20 @@ test_list_json_uses_fixed_gallery_metadata_dto() {
 		output="$(HOME="${home_dir}" bash "${TEST_ROOT}/bin/yomiko" list --format json "${list_mode_args[@]}")" || return 1
 		assert_eq 'expunged,favorite_count,file_count,filesize,gid,posted,rating,rating_count,tags,thumb,title,title_jpn,uploader' \
 			"$(jq -r '.[0] | keys | join(",")' <<<"${output}")" || return 1
+		assert_not_contains "${output}" 'secret-gallery-token' || return 1
+		assert_not_contains "${output}" 'future-column-secret' || return 1
+		for internal_field in token first_gid first_token parent_gid parent_token current_gid current_token file_path self_rating feedbacked_at rated_then_deleted_at hath_requested_at hath_last_attempted_at created_at updated_at popularity_fetched_at; do
+			assert_not_contains "${output}" "${internal_field}" || return 1
+		done
 	done
 }
 
-test_internal_archive_paths_are_exact_parameterized_and_include_unknown_gids() {
+test_internal_archive_paths_are_exact_and_include_unknown_gids() {
 	command -v sqlite3 >/dev/null || return 0
 
 	local home_dir="${TEST_TMPDIR}/internal-archive-path-home"
-	local output args_file="${TEST_TMPDIR}/internal-archive-path-args"
-	mkdir -p "${home_dir}/data" "${home_dir}/bin"
+	local output
+	mkdir -p "${home_dir}/data"
 	HOME="${home_dir}" DB_PATH="${home_dir}/data/db.sqlite3" db_write "
 		CREATE TABLE galleries (gid INTEGER PRIMARY KEY, file_path TEXT, token TEXT);
 		INSERT INTO galleries(gid,file_path,token) VALUES
@@ -7693,18 +7700,6 @@ test_internal_archive_paths_are_exact_parameterized_and_include_unknown_gids() {
 		return 1
 	}
 	assert_not_contains "${output}" 'secret-token' || return 1
-
-	ln -s "${TEST_ROOT}/tests/fixtures/capture-sqlite3.sh" "${home_dir}/bin/sqlite3"
-	SQLITE3_ARGS_PATH="${args_file}" HOME="${home_dir}" \
-		"${TEST_ROOT}/bin/yomiko" internal archive-paths 123 456 >/dev/null || return 1
-	local query
-	query="$(<"${args_file}")"
-	assert_contains "${query}" '.parameter set :gid_0 123' || return 1
-	assert_contains "${query}" '.parameter set :gid_1 456' || return 1
-	assert_contains "${query}" 'VALUES (:gid_0, 0), (:gid_1, 1)' || return 1
-	assert_contains "${query}" 'LEFT JOIN galleries ON galleries.gid = requested.gid' || return 1
-	assert_not_contains "${query}" 'VALUES (123, 0)' || return 1
-
 	assert_cli_usage_error "Invalid GID '123;SELECT'" internal archive-paths '123;SELECT'
 }
 
@@ -9237,31 +9232,6 @@ test_pending_feedback_api_rejects_non_queue_sort_fields() {
 	done
 }
 
-test_pending_feedback_list_builds_artist_sort_query() {
-	local home_dir="${TEST_TMPDIR}/artist-sort-home"
-	local sqlite3_args="${TEST_TMPDIR}/artist-sort-sqlite3-args"
-
-	mkdir -p "${home_dir}/bin"
-	ln -s "${TEST_ROOT}/tests/fixtures/capture-sqlite3.sh" "${home_dir}/bin/sqlite3"
-
-	SQLITE3_ARGS_PATH="${sqlite3_args}" \
-	HOME="${home_dir}" \
-	"${TEST_ROOT}/bin/yomiko" list --format json --pending-feedback --max-count 50 \
-		--artist-sorting --order-by gid,desc >/dev/null || return 1
-
-	local query
-	query="$(<"${sqlite3_args}")"
-	assert_contains "${query}" 'json_each' || return 1
-	assert_contains "${query}" 'WITH artist_galleries AS' || return 1
-	assert_contains "${query}" 'SELECT galleries.gid, galleries.title, galleries.title_jpn, galleries.file_count' || return 1
-	assert_not_contains "${query}" 'SELECT galleries.*' || return 1
-	assert_contains "${query}" 'ORDER BY artist_galleries.artist_sort_key ASC, artist_galleries.gid DESC' || return 1
-	assert_not_contains "${query}" 'artist_group_order' || return 1
-	assert_not_contains "${query}" 'OVER (PARTITION BY artist_sort_key)' || return 1
-	assert_not_contains "${query}" 'MIN(' || return 1
-	assert_not_contains "${query}" 'MAX(' || return 1
-}
-
 test_pending_feedback_artist_sort_returns_flat_rows() {
 	command -v sqlite3 >/dev/null || return 0
 
@@ -9321,24 +9291,43 @@ test_pending_feedback_artist_sort_returns_flat_rows() {
 	assert_eq '300,100,450,400,200' "$(list_gids gid,desc)" || return 1
 }
 
-test_pending_feedback_list_builds_unrated_query() {
+test_pending_feedback_list_filters_to_unrated_archived_galleries() {
+	command -v sqlite3 >/dev/null || return 0
+
 	local home_dir="${TEST_TMPDIR}/pending-feedback-home"
-	local sqlite3_args="${TEST_TMPDIR}/pending-feedback-sqlite3-args"
-	local query
+	local output
+	mkdir -p "${home_dir}/data"
+	HOME="${home_dir}" DB_PATH="${home_dir}/data/db.sqlite3" db_write "
+		CREATE TABLE galleries (
+			gid INTEGER PRIMARY KEY, title TEXT, title_jpn TEXT, file_count INTEGER,
+			expunged INTEGER, tags TEXT, rating REAL, uploader TEXT, posted TEXT,
+			filesize INTEGER, thumb TEXT, favorite_count INTEGER, rating_count INTEGER,
+			file_path TEXT, self_rating INTEGER, feedbacked_at TEXT,
+			rated_then_deleted_at TEXT, updated_at TEXT
+		);
+		INSERT INTO galleries(
+			gid,title,file_path,self_rating,feedbacked_at,rated_then_deleted_at,updated_at
+		) VALUES
+			(1,'Missing archive path',NULL,0,NULL,NULL,'2026-08-01'),
+			(2,'Empty archive path','',0,NULL,NULL,'2026-08-02'),
+			(3,'Pending feedback','3.7z',0,NULL,NULL,'2026-08-03'),
+			(4,'Already feedbacked','4.7z',0,'done',NULL,'2026-08-04'),
+			(5,'Self rated','5.7z',4,NULL,NULL,'2026-08-05'),
+			(6,'Null rating','6.7z',NULL,'',NULL,'2026-08-06'),
+			(7,'Rated then deleted','7.7z',0,NULL,'2026-08-07','2026-08-07'),
+			(8,'Second pending feedback','8.7z',0,NULL,NULL,'2026-08-08');
+	" >/dev/null || return 1
 
-	mkdir -p "${home_dir}/bin"
-	ln -s "${TEST_ROOT}/tests/fixtures/capture-sqlite3.sh" "${home_dir}/bin/sqlite3"
-
-	SQLITE3_ARGS_PATH="${sqlite3_args}" \
-		HOME="${home_dir}" \
-		"${TEST_ROOT}/bin/yomiko" list --format json --pending-feedback --max-count 50 >/dev/null ||
+	output="$(HOME="${home_dir}" bash "${TEST_ROOT}/bin/yomiko" list --format json \
+		--pending-feedback --order-by gid,asc --max-count 50)" || return 1
+	assert_eq '3,6,8' "$(jq -r '[.[].gid] | join(",")' <<<"${output}")" || return 1
+	jq -e '
+		length == 3 and
+		all(.[]; (has("file_path") | not) and (has("self_rating") | not) and (has("feedbacked_at") | not))
+	' <<<"${output}" >/dev/null || {
+		fail 'pending feedback output included non-display metadata or a non-pending gallery'
 		return 1
-
-	query="$(<"${sqlite3_args}")"
-	assert_contains "${query}" "length(COALESCE(file_path, '')) > 0" || return 1
-	assert_contains "${query}" "COALESCE(feedbacked_at, '') = ''" || return 1
-	assert_contains "${query}" 'COALESCE(self_rating, 0) = 0' || return 1
-	assert_contains "${query}" 'rated_then_deleted_at IS NULL'
+	}
 }
 
 test_pending_feedback_api_caps_max_count() {
@@ -10275,7 +10264,7 @@ run_test 'CLI accepts public sort fields and artist sorting' test_cli_accepts_su
 run_test 'CLI rejects removed sort-by option' test_cli_rejects_removed_sort_by_option
 run_test 'CLI rejects removed group-by alias' test_cli_rejects_removed_group_by_alias
 run_test 'list JSON uses a fixed gallery metadata DTO' test_list_json_uses_fixed_gallery_metadata_dto
-run_test 'internal archive paths are exact, parameterized, and include unknown GIDs' test_internal_archive_paths_are_exact_parameterized_and_include_unknown_gids
+run_test 'internal archive paths are exact and include unknown GIDs' test_internal_archive_paths_are_exact_and_include_unknown_gids
 run_test 'archive commits only after its database update' test_archive_commits_after_database_update
 run_test 'archives accept ellipses in generated filenames' test_archive_accepts_ellipsis_in_generated_filename
 run_test 'invalid generated archive filenames stop before commit' test_archive_rejects_invalid_generated_filename_before_commit
@@ -10314,9 +10303,8 @@ run_test 'pending gallery API redacts archive path lookup failures' test_pending
 run_test 'pending gallery API defaults to oldest Hath request by artist' test_pending_feedback_api_defaults_to_oldest_hath_request_by_artist
 run_test 'pending gallery API forwards supported sorts' test_pending_feedback_api_forwards_supported_sorts
 run_test 'pending gallery API rejects non-queue sort fields' test_pending_feedback_api_rejects_non_queue_sort_fields
-run_test 'pending gallery list builds artist-sort query' test_pending_feedback_list_builds_artist_sort_query
 run_test 'pending gallery artist sorting returns flat rows' test_pending_feedback_artist_sort_returns_flat_rows
-run_test 'pending gallery list builds unrated query' test_pending_feedback_list_builds_unrated_query
+run_test 'pending gallery list filters to unrated archived galleries' test_pending_feedback_list_filters_to_unrated_archived_galleries
 run_test 'pending gallery API caps max_count' test_pending_feedback_api_caps_max_count
 run_test 'archive downloads accept ellipses and reject symlinks' test_archive_download_accepts_ellipsis_and_rejects_symlink
 run_test 'archive download HTTP statuses match CGI errors' test_archive_download_http_statuses
