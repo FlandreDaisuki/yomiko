@@ -235,7 +235,8 @@ SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
        is_terminal,blocked_reason,component_gids
   FROM revision_projection;
 CREATE TEMP TABLE metrics_ready_revision_terminals AS
-SELECT terminal_gid AS gid
+-- MIN does not preserve integer affinity. Set it before indexing the GID.
+SELECT CAST(terminal_gid AS INTEGER) AS gid
   FROM metrics_revision_projection
  WHERE ready=1 AND is_terminal=1;
 CREATE INDEX metrics_ready_revision_terminals_gid

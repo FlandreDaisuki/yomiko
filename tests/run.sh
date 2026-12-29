@@ -8729,7 +8729,7 @@ test_metrics_gallery_totals_distinguish_rows_and_revision_terminals() {
 	command -v sqlite3 >/dev/null || return 0
 
 	local home_dir="${TEST_TMPDIR}/metrics-gallery-terminals-home"
-	local output status_sum
+	local output status_sum gid_matches
 	mkdir -p "${home_dir}/migrations" "${home_dir}/data" "${home_dir}/bin"
 	cp "${TEST_ROOT}"/migrations/*.sql "${home_dir}/migrations/"
 	HOME="${home_dir}"
@@ -8745,6 +8745,17 @@ test_metrics_gallery_totals_distinguish_rows_and_revision_terminals() {
 		(102,'token-102','Incomplete terminal','[]',NULL,NULL,NULL,101,'token-101',NULL,NULL,NULL),
 		(103,'token-103','Scoreable terminal','[\"language:chinese\",\"other:tankoubon\"]',
 		 'current.7z',NULL,NULL,NULL,NULL,10,1,1);" || return 1
+
+	# Numeric text tests affinity. typeof() alone only checks the stored value.
+	# Both the parent and current references point from 101 to 102.
+	gid_matches="$(db_query \
+		".parameter set :requested_gids $(db_parameter_text '[101,102,103]')" \
+		"$(metrics_request_snapshot_sql)" \
+		"$(variants_revision_projection_sql status)
+		 SELECT (SELECT COUNT(*) FROM status_valid_edges
+		          WHERE from_gid='101' AND to_gid='102'),
+		        (SELECT COUNT(*) FROM scoreable_revision_terminals WHERE gid='103');")" || return 1
+	assert_eq '2|1' "${gid_matches}" || return 1
 
 	output="$(bash "${TEST_ROOT}/bin/yomiko" metrics)" || return 1
 	status_sum="$(awk '/^yomiko_gallery_status[{]/ {sum += $NF} END {print sum+0}' <<<"${output}")" || return 1

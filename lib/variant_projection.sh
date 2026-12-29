@@ -171,7 +171,10 @@ status_relation_edges AS MATERIALIZED (
       OR relation.target_token IS NOT NULL
 ),
 status_valid_edges AS MATERIALIZED (
-  SELECT from_gid,to_gid,relation
+  -- CASE loses integer affinity. Restore it after the GID and token checks
+  -- so the outgoing edge and cycle joins can use indexes.
+  SELECT CAST(from_gid AS INTEGER) AS from_gid,
+         CAST(to_gid AS INTEGER) AS to_gid,relation
     FROM status_relation_edges
    WHERE is_valid=1 AND relation IN ('parent','current')
 ),

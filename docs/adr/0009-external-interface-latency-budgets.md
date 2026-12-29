@@ -92,6 +92,32 @@ fresh-ungrouped measurement is added below after verification.
   elapsed-time target is assigned to other CLI mutations, workers,
   filesystem-heavy commands, or provider integrations.
 
+### Integer affinity for projected GIDs (2026-12-29)
+
+Keep integer affinity for GIDs that a query uses as join keys or index keys.
+SQLite can return an integer from `CASE` or `MIN()` without giving the
+expression integer affinity. A temporary table created with
+`CREATE TABLE ... AS SELECT` inherits the type from the expression.
+This can cause repeated scans even when an index exists.
+
+- Check that the GID is a positive integer in the signed 64-bit range.
+  For a revision reference, also check the gallery token before conversion.
+  Never use a cast to validate input. SQLite converts `'123x'` to `123` and
+  `'abc'` to `0` when you cast them to integers.
+- Keep a direct reference to an integer column when possible. If an expression
+  loses integer affinity, use `CAST(expression AS INTEGER)` in the output
+  column or declare the temporary column as `INTEGER`. Keep the same affinity
+  in each branch of a compound query.
+- Keep the indexed column free of casts in join and filter conditions.
+  Check the results and `EXPLAIN QUERY PLAN` on representative data.
+  Compare the complete request times against the limits above.
+
+For example, `status_valid_edges` restores integer affinity for `from_gid`
+and `to_gid` after the reference checks. The metrics query restores it for
+`terminal_gid` when it builds `metrics_ready_revision_terminals`.
+See the SQLite rules for [expression affinity](https://sqlite.org/datatype3.html#affinity_of_expressions)
+and [integer conversion](https://sqlite.org/lang_expr.html#castexpr).
+
 ### Public HTTP route registry
 
 The production surface has eleven public `web/api/*.sh` scripts, excluding
@@ -104,7 +130,7 @@ of the production surface.
 | --- | --- | --- | --- |
 | `GET /health` (`/api/health.sh`) | Direct health response | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep: cold `0.007770s`; 20-warm p95 `0.011301s`. |
 | `GET /yomiko.user.js` (`/api/install_userscript.sh`) | Render and serve the userscript | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep: cold `0.017117s`; 20-warm p95 `0.040838s`. |
-| `GET /metrics` (`/api/metrics.sh`) | `yomiko metrics` | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep: cold `0.356251s`; 20-warm p95 `0.461498s`; response 24,076 B. |
+| `GET /metrics` (`/api/metrics.sh`) | `yomiko metrics` | Strict `<500ms` | On 2026-12-29, the schema-32 test database had 3,010 galleries. The first request took `0.332068s`. The p95 for 20 warm requests was `0.384229s`. Each response had HTTP status 200 and 24,246 bytes. |
 | `GET /api/galleries.sh` | `yomiko gallery-status <gids...>` | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep: one GID, cold `0.166074s`, p95 `0.190920s`; response 419 B. |
 | `GET /api/pending_feedback_galleries.sh` | Bounded `yomiko list --format json --pending-feedback --artist-sorting`, followed by one batched `yomiko internal archive-paths <gid...>` lookup | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep: cold `0.156562s`; 20-warm p95 `0.222909s`; response 18,567 B. |
 | `GET /api/pending_variant_reviews.sh` | `yomiko variants pending-reviews` | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep: cold `0.251844s`; 20-warm p95 `0.316791s`; response 210,513 B. |
