@@ -1162,11 +1162,10 @@ is independent of the container build version shown in its description.
 
 `docker/Dockerfile`:
 
-- Uses Alpine `3.23.2` by default.
+- Uses Alpine `3.25.1` by default for the test, debug, and production images.
 - Installs:
   - `7zip`
   - `bash`
-  - `busybox-extras`
   - `curl`
   - `fd`
   - `imagemagick`
@@ -1174,8 +1173,15 @@ is independent of the container build version shown in its description.
   - `imagemagick-webp`
   - `jq`
   - `ripgrep`
-  - `sqlite`
   - `utf8proc`
+- Copies the `busybox-extras` executable from an Alpine `3.24.4` stage to
+  `/usr/sbin/httpd`. BusyBox 1.38.0 rejects `OPTIONS` and `PUT` before CGI
+  runs. Remove this stage when the default Alpine package passes both HTTP
+  status tests.
+- Builds the SQLite 3.53.7 CLI from source as a temporary workaround.
+  The test, debug, and production images use the same executable.
+  [ADR-0018](adr/0018-temporary-sqlite-version-pin.md) gives the conditions
+  for an update to the latest stable SQLite release.
 - Compiles `/usr/local/bin/utf8proc-nfkc` in a separate build stage using
   `build-base` and `utf8proc-dev`; compiler packages are absent from runtime
   images.
@@ -1301,8 +1307,8 @@ recorded in [ADR-0012: Parallel playground test harness](./adr/0012-parallel-pla
 The runtime directly uses Bash, SQLite, jq, curl, ripgrep, fd, ImageMagick,
 7-Zip, `utf8proc` through the compiled `utf8proc-nfkc` helper, `flock`, and
 standard Alpine/BusyBox utilities. The image is expected to provide that
-complete command set through the Dockerfile's explicit package list and its
-Alpine/BusyBox base environment. Python is not a runtime or test-image
+complete command set through the Dockerfile's build stages, package list,
+and Alpine/BusyBox base environment. Python is not a runtime or test-image
 dependency.
 
 ## Notable Current Gaps / Risks
