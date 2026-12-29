@@ -413,6 +413,7 @@ run_blocked_case() {
 run_transaction_fault_case() {
   local owner='transaction-owner'
   local tuple group_id job_id run_id before after status
+  local steps="${TEMP_ROOT}/incomplete-steps" evidence fault
   new_database transaction-rollback
   seed_live_projection
   tuple="$(new_discovery_run "${owner}")"
@@ -424,27 +425,37 @@ run_transaction_fault_case() {
     910002 fault-terminal-token
   assert_eq '' "$(variants_discovery_publish_block_reason "${run_id}")"
   before="$(live_snapshot)"
-  db_write "
-    CREATE TRIGGER fault_after_publication_upsert
-      AFTER UPDATE OF title ON galleries
-      WHEN NEW.gid=910001 AND NEW.title='After publication'
-    BEGIN
-      SELECT RAISE(ABORT,'controlled publication fault');
-    END;
-  "
+
+  # An empty final step must stop publication before it changes the evidence.
+  cp -R "${VARIANTS_DISCOVERY_SQL_DIR}" "${steps}"
+  : >"${steps}/finalize.sql"
+  evidence="$(db_query "SELECT evidence_json FROM variant_discovery_candidates WHERE run_id=${run_id};")"
   status=0
-  variants_discovery_publish "${run_id}" "${job_id}" "${group_id}" "${owner}" \
-    >/dev/null 2>"${TEMP_ROOT}/transaction-fault.log" || status=$?
-  assert_eq 76 "${status}"
-  after="$(live_snapshot)"
-  assert_eq "${before}" "${after}"
-  # A DB error must roll back the frozen candidates too; otherwise a retry
-  # could publish a half-applied snapshot with no matching run state.
-  assert_eq 1 "$(db_query "SELECT COUNT(*) FROM variant_discovery_candidates
-    WHERE run_id=${run_id} AND state='complete';")"
-  assert_eq 'running' "$(db_query "SELECT status FROM variant_discovery_runs WHERE id=${run_id};")"
-  assert_eq 'leased' "$(db_query "SELECT status FROM variant_jobs WHERE id=${job_id};")"
-  db_write 'DROP TRIGGER fault_after_publication_upsert;'
+  VARIANTS_DISCOVERY_SQL_DIR="${steps}" \
+    variants_discovery_publish "${run_id}" "${job_id}" "${group_id}" "${owner}" >/dev/null || status=$?
+  assert_eq 1 "${status}"
+  assert_eq "${evidence}" "$(db_query "SELECT evidence_json FROM variant_discovery_candidates WHERE run_id=${run_id};")"
+  assert_eq "${before}" "$(live_snapshot)"
+
+  # Check rollback at the first live update and after the staged rows are gone.
+  for fault in \
+    "AFTER UPDATE OF title ON galleries WHEN NEW.gid=910001 AND NEW.title='After publication'" \
+    "AFTER UPDATE OF status ON variant_jobs WHEN NEW.id=${job_id} AND NEW.status='completed'"; do
+    db_write "CREATE TRIGGER publication_fault ${fault}
+      BEGIN
+        SELECT RAISE(ABORT,'controlled publication fault');
+      END;"
+    status=0
+    variants_discovery_publish "${run_id}" "${job_id}" "${group_id}" "${owner}" \
+      >/dev/null 2>"${TEMP_ROOT}/transaction-fault.log" || status=$?
+    assert_eq 76 "${status}"
+    assert_eq "${before}" "$(live_snapshot)"
+    assert_eq 1 "$(db_query "SELECT COUNT(*) FROM variant_discovery_candidates
+      WHERE run_id=${run_id} AND state='complete';")"
+    assert_eq 'running' "$(db_query "SELECT status FROM variant_discovery_runs WHERE id=${run_id};")"
+    assert_eq 'leased' "$(db_query "SELECT status FROM variant_jobs WHERE id=${job_id};")"
+    db_write 'DROP TRIGGER publication_fault;'
+  done
 
   variants_discovery_publish "${run_id}" "${job_id}" "${group_id}" "${owner}" >/dev/null
   assert_eq 'completed' "$(db_query "SELECT status FROM variant_discovery_runs WHERE id=${run_id};")"
