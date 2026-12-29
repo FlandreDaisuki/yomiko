@@ -889,6 +889,9 @@ variants_discovery_publish() {
     fi
   done
 
+  # Run the same SQL before and after the group and review changes.
+  reconcile_sql="$(variants_identity_reconcile_sql publish)" || return
+
   variants_discovery_build_evidence "${run_id}" "${group_id}" "${owner}" || return $?
   preflight_reason="$(variants_discovery_publish_block_reason "${run_id}")" || return 1
   if [[ -n "${preflight_reason}" ]]; then
@@ -897,8 +900,6 @@ variants_discovery_publish() {
 
   scope_sql="$(variants_discovery_publish_scope_sql)" || return
   revision_sql="$(variants_revision_projection_sql status_publish)" || return
-  # Run the same SQL before and after the group and review changes.
-  reconcile_sql="$(variants_identity_reconcile_sql publish)" || return
 
   db_write \
     ".parameter set :run_id ${run_id}" \

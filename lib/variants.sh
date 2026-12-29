@@ -5,6 +5,7 @@
 
 VARIANTS_WORK_LOCK_PATH="/tmp/yomiko-variants.lockfile"
 VARIANTS_EXPLICIT_FEEDBACK_PRIORITY=1000
+VARIANTS_IDENTITY_SQL_DIR="${BASH_SOURCE[0]%/*}/sql/identity"
 # Returned by variants_downgrade_feedback when the GID has no confirmed group.
 # Callers must then preserve the existing single-gallery feedback path.
 VARIANTS_NOT_GROUPED_STATUS=3
@@ -59,17 +60,115 @@ variants_current_gid() {
   printf '%s\n' "${current_gid}"
 }
 
-# Rebuild the transaction-local identity-class projection and make the stored
-# candidate-review queue agree with it. Callers must already hold a
-# BEGIN IMMEDIATE transaction. They may populate identity_reconcile_extra_gid
-# before invoking this block when a transaction introduces endpoints that are
-# not yet referenced by a review or pair (discovery publication does this).
-variants_identity_reconcile_sql() {
-  local identity_scope="${1:-global}"
-  local preserve_revision_projection=false
-  [[ "${identity_scope}" == reuse ]] && preserve_revision_projection=true
-  cat <<'SQL'
+# Prepare revision data once for a candidate decision. The second pass must
+# read the new membership and reviews, but it can use the same GIDs and links.
+variants_identity_revision_sql() {
+  local scope="$1" projection=reconcile revision_source=revision_projection candidate_sql
+  [[ "${scope}" != reuse ]] || return 0
+
+  heredoc_print <<'SQL'
 DROP VIEW IF EXISTS temp.identity_scoreable_revision_terminals;
+DROP TABLE IF EXISTS temp.identity_revision_projection;
+DROP TABLE IF EXISTS temp.identity_reconcile_scope_gid;
+CREATE TEMP TABLE IF NOT EXISTS identity_reconcile_extra_gid(
+  gid INTEGER PRIMARY KEY
+);
+SQL
+  case "${scope}" in
+  candidate)
+    if ! candidate_sql="$(<"${VARIANTS_IDENTITY_SQL_DIR}/candidate_scope.sql")" ||
+      [[ -z "${candidate_sql}" ]]; then
+      log_err "Cannot load the candidate identity scope."
+      return 1
+    fi
+    printf '%s\n' "${candidate_sql}"
+    projection=resolve_identity
+    ;;
+  global) ;;
+  publish) revision_source=variant_publish_revision_projection ;;
+  *) return 2 ;;
+  esac
+
+  # Both passes look up terminals by GID. A ready terminal has revision_gid=terminal_gid.
+  heredoc_print <<'SQL'
+CREATE TEMP TABLE identity_revision_projection(
+  revision_gid INTEGER PRIMARY KEY,
+  terminal_gid INTEGER,
+  component_gid INTEGER,
+  ready INTEGER,
+  is_terminal INTEGER
+);
+INSERT INTO identity_revision_projection(revision_gid,terminal_gid,component_gid,ready,is_terminal)
+SQL
+  if [[ "${scope}" != publish ]]; then
+    variants_revision_projection_sql "${projection}" || return
+  fi
+  heredoc_print <<SQL
+SELECT revision_gid,terminal_gid,component_gid,ready,is_terminal FROM ${revision_source};
+CREATE TEMP VIEW identity_scoreable_revision_terminals AS
+SELECT revision_gid AS gid
+  FROM identity_revision_projection
+ WHERE ready=1 AND is_terminal=1;
+SQL
+}
+
+# Select each pass's input rows. A local decision follows both review endpoints
+# and includes the winner reviews of historical owners and active groups.
+variants_identity_inputs_sql() {
+  local scope="$1" member_source review_source gid_source self_pair_filter=''
+  case "${scope}" in
+  candidate|reuse)
+    # Drive indexed lookups from this review's GIDs, even with a large queue.
+    gid_source='SELECT gid FROM identity_reconcile_scope_gid'
+    member_source="identity_reconcile_scope_gid AS scope
+      CROSS JOIN gallery_variants AS member ON member.gid=scope.gid"
+    self_pair_filter='AND pair.low_gid IN (SELECT gid FROM identity_reconcile_scope_gid)'
+    review_source="(
+    WITH identity_candidate_review_scope(review_id,group_id) AS MATERIALIZED (
+      SELECT review.id,review.group_id
+        FROM identity_relevant_gid AS scope
+        CROSS JOIN variant_groups AS owner ON owner.source_gid=scope.gid
+        CROSS JOIN variant_reviews AS review ON review.group_id=owner.id
+       WHERE review.review_type='candidate_identity' AND review.status='pending'
+      UNION
+      SELECT review.id,review.group_id
+        FROM identity_relevant_gid AS scope
+        CROSS JOIN variant_reviews AS review ON review.candidate_gid=scope.gid
+       WHERE review.review_type='candidate_identity' AND review.status='pending'
+    )
+      SELECT review_id FROM identity_candidate_review_scope
+      UNION
+      SELECT winner.id
+        FROM identity_candidate_review_scope AS candidate
+        CROSS JOIN variant_reviews AS winner ON winner.group_id=candidate.group_id
+       WHERE winner.review_type='winner' AND winner.status='pending'
+      UNION
+      SELECT winner.id
+        FROM identity_active_membership AS active
+        CROSS JOIN variant_reviews AS winner ON winner.group_id=active.active_group_id
+       WHERE winner.review_type='winner' AND winner.status='pending'
+  ) AS target
+  CROSS JOIN variant_reviews AS review ON review.id=target.review_id"
+    ;;
+  global|publish)
+    gid_source="SELECT gid FROM identity_active_membership
+  UNION ALL
+  SELECT grouped.source_gid
+    FROM variant_reviews AS review
+    JOIN variant_groups AS grouped ON grouped.id=review.group_id
+   WHERE review.review_type='candidate_identity'
+  UNION ALL
+  SELECT candidate_gid FROM variant_reviews WHERE review_type='candidate_identity'
+  UNION ALL SELECT low_gid FROM gallery_identity_pairs
+  UNION ALL SELECT high_gid FROM gallery_identity_pairs
+  UNION ALL SELECT gid FROM identity_reconcile_extra_gid"
+    member_source='gallery_variants AS member'
+    review_source='variant_reviews AS review'
+    ;;
+  *) return 2 ;;
+  esac
+
+  heredoc_print <<SQL
 DROP TABLE IF EXISTS temp.identity_actionable_review;
 DROP TABLE IF EXISTS temp.identity_pending_candidate;
 DROP TABLE IF EXISTS temp.identity_class_pair;
@@ -80,143 +179,14 @@ DROP TABLE IF EXISTS temp.identity_gid_class;
 DROP TABLE IF EXISTS temp.identity_active_membership;
 DROP TABLE IF EXISTS temp.identity_relevant_gid;
 DROP TABLE IF EXISTS temp.identity_invariant_guard;
-DROP TABLE IF EXISTS temp.identity_review_visibility;
-SQL
-  if [[ "${preserve_revision_projection}" != true ]]; then
-    cat <<'SQL'
-DROP TABLE IF EXISTS temp.identity_revision_projection;
-DROP TABLE IF EXISTS temp.identity_reconcile_scope_gid;
-SQL
-  fi
-  cat <<'SQL'
-CREATE TEMP TABLE IF NOT EXISTS identity_reconcile_extra_gid(
-  gid INTEGER PRIMARY KEY
+DROP TABLE IF EXISTS temp.identity_review_input;
+
+CREATE TEMP TABLE identity_invariant_guard(
+  conflict_count INTEGER NOT NULL CHECK(conflict_count=0)
 );
-SQL
-  if [[ "${identity_scope}" == candidate ]]; then
-    cat <<'SQL'
-CREATE TEMP TABLE identity_reconcile_scope_gid(gid INTEGER PRIMARY KEY);
-WITH RECURSIVE identity_scope_walk(gid) AS (
-  SELECT grouped.source_gid
-    FROM variant_reviews AS review
-    JOIN variant_groups AS grouped ON grouped.id=review.group_id
-   WHERE review.id=:review_id
-     AND review.review_type='candidate_identity'
-     AND review.status='pending'
-     AND review.superseded_at IS NULL
-  UNION
-  SELECT review.candidate_gid
-    FROM variant_reviews AS review
-   WHERE review.id=:review_id
-     AND review.review_type='candidate_identity'
-     AND review.status='pending'
-     AND review.superseded_at IS NULL
-     AND review.candidate_gid IS NOT NULL
-  UNION
-  SELECT gid FROM identity_reconcile_extra_gid
-  UNION
-  SELECT target.gid
-    FROM identity_scope_walk AS walk
-    JOIN galleries AS source ON source.gid=walk.gid
-    JOIN galleries AS target
-      ON target.gid=source.parent_gid
-     AND target.token IS source.parent_token
-   WHERE source.parent_gid IS NOT NULL
-     AND source.parent_token IS NOT NULL
-  UNION
-  SELECT source.gid
-    FROM identity_scope_walk AS walk
-    JOIN galleries AS target ON target.gid=walk.gid
-    JOIN galleries AS source
-      ON source.parent_gid=target.gid
-     AND source.parent_token IS target.token
-   WHERE source.parent_token IS NOT NULL
-  UNION
-  SELECT target.gid
-    FROM identity_scope_walk AS walk
-    JOIN galleries AS source ON source.gid=walk.gid
-    JOIN galleries AS target
-      ON target.gid=source.current_gid
-     AND target.token IS source.current_token
-   WHERE source.current_gid IS NOT NULL
-     AND source.current_token IS NOT NULL
-  UNION
-  SELECT source.gid
-    FROM identity_scope_walk AS walk
-    JOIN galleries AS target ON target.gid=walk.gid
-    JOIN galleries AS source
-      ON source.current_gid=target.gid
-     AND source.current_token IS target.token
-   WHERE source.current_token IS NOT NULL
-  UNION
-  SELECT member.gid
-    FROM identity_scope_walk AS walk
-    JOIN gallery_variants AS hit
-      ON hit.gid=walk.gid AND hit.membership_state='confirmed'
-    JOIN variant_groups AS owner
-      ON owner.id=hit.group_id AND owner.identity_active=1
-    JOIN gallery_variants AS member
-      ON member.group_id=owner.id AND member.membership_state='confirmed'
-  UNION
-  SELECT pair.high_gid
-    FROM identity_scope_walk AS walk
-    JOIN gallery_identity_pairs AS pair ON pair.low_gid=walk.gid
-  UNION
-  SELECT pair.low_gid
-    FROM identity_scope_walk AS walk
-    JOIN gallery_identity_pairs AS pair ON pair.high_gid=walk.gid
-  UNION
-  SELECT review.candidate_gid
-    FROM identity_scope_walk AS walk
-    JOIN variant_groups AS owner ON owner.source_gid=walk.gid
-    JOIN variant_reviews AS review ON review.group_id=owner.id
-   WHERE review.review_type='candidate_identity'
-     AND review.status='pending'
-     AND review.candidate_gid IS NOT NULL
-  UNION
-  SELECT owner.source_gid
-    FROM identity_scope_walk AS walk
-    JOIN variant_reviews AS review ON review.candidate_gid=walk.gid
-    JOIN variant_groups AS owner ON owner.id=review.group_id
-   WHERE review.review_type='candidate_identity'
-     AND review.status='pending'
-)
-INSERT OR IGNORE INTO identity_reconcile_scope_gid(gid)
-SELECT gid FROM identity_scope_walk WHERE gid IS NOT NULL;
-CREATE TEMP TABLE identity_revision_projection AS
-SQL
-    variants_revision_projection_sql resolve_identity
-    cat <<'SQL'
-SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
-       is_terminal,blocked_reason,component_gids,edge_provenance
-  FROM revision_projection;
-SQL
-  elif [[ "${identity_scope}" == reuse ]]; then
-    :
-  elif [[ "${identity_scope}" == publish ]]; then
-    cat <<'SQL'
-CREATE TEMP TABLE identity_revision_projection AS
-SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
-       is_terminal,blocked_reason,component_gids,NULL AS edge_provenance
-  FROM variant_publish_revision_projection;
-SQL
-  else
-    cat <<'SQL'
-CREATE TEMP TABLE identity_revision_projection AS
-SQL
-    variants_revision_projection_sql reconcile
-    cat <<'SQL'
-SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
-       is_terminal,blocked_reason,component_gids,edge_provenance
-  FROM revision_projection;
-SQL
-  fi
-  cat <<'SQL'
-CREATE TEMP VIEW identity_scoreable_revision_terminals AS
-SELECT revision_gid,terminal_gid AS gid,terminal_gid,component_gid,
-       component_size,component_gids,edge_provenance,is_terminal
-  FROM identity_revision_projection
- WHERE ready=1 AND is_terminal=1;
+INSERT INTO identity_invariant_guard(conflict_count)
+SELECT COUNT(*) FROM gallery_identity_pairs AS pair
+ WHERE pair.low_gid=pair.high_gid ${self_pair_filter};
 
 CREATE TEMP TABLE identity_active_membership AS
 SELECT selected.gid, selected.active_group_id,
@@ -227,20 +197,7 @@ SELECT selected.gid, selected.active_group_id,
            ROW_NUMBER() OVER (
              PARTITION BY member.gid
              ORDER BY grouped.identity_active DESC, grouped.id) AS gid_rank
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-      FROM identity_reconcile_scope_gid AS scoped_member
-      JOIN gallery_variants AS member
-        ON member.gid=scoped_member.gid
-       AND member.membership_state='confirmed'
-SQL
-  else
-    cat <<'SQL'
-      FROM gallery_variants AS member
-SQL
-  fi
-  cat <<'SQL'
+      FROM ${member_source}
       JOIN variant_groups AS grouped
         ON grouped.id=member.group_id AND grouped.identity_active=1
       WHERE member.membership_state='confirmed'
@@ -250,541 +207,58 @@ SQL
  WHERE selected.gid_rank=1;
 
 CREATE TEMP TABLE identity_relevant_gid(gid INTEGER PRIMARY KEY);
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    :
-  else
-    cat <<'SQL'
-INSERT OR IGNORE INTO identity_relevant_gid(gid)
-SELECT gid FROM identity_active_membership;
-INSERT OR IGNORE INTO identity_relevant_gid(gid)
-SELECT grouped.source_gid
-  FROM variant_reviews AS review
-  JOIN variant_groups AS grouped ON grouped.id=review.group_id
- WHERE review.review_type='candidate_identity';
-INSERT OR IGNORE INTO identity_relevant_gid(gid)
-SELECT candidate_gid FROM variant_reviews
- WHERE review_type='candidate_identity';
-INSERT OR IGNORE INTO identity_relevant_gid(gid)
-SELECT low_gid FROM gallery_identity_pairs;
-INSERT OR IGNORE INTO identity_relevant_gid(gid)
-SELECT high_gid FROM gallery_identity_pairs;
-INSERT OR IGNORE INTO identity_relevant_gid(gid)
-SELECT gid FROM identity_reconcile_extra_gid;
-SQL
-  fi
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-INSERT OR IGNORE INTO identity_relevant_gid(gid)
-SELECT gid FROM identity_reconcile_scope_gid;
-SQL
-  fi
-  if [[ "${identity_scope}" == publish ]]; then
-    cat <<'SQL'
-DELETE FROM identity_relevant_gid
- WHERE gid NOT IN (SELECT gid FROM variant_publish_scope_gid);
-SQL
-  fi
-  cat <<'SQL'
-
--- The durable visibility view intentionally hides superseded rows from the
--- web queue.  Reconciliation also needs to consider those rows, however:
--- after an ungroup removes the class that superseded a review, the historical
--- review is the candidate that must be reopened.  Keep the same scoreable
--- revision-terminal visibility rules while omitting only the queue-specific
--- superseded test.
-CREATE TEMP TABLE identity_review_visibility AS
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-WITH identity_candidate_review_scope(review_id,group_id) AS MATERIALIZED (
-  SELECT review.id,review.group_id
-    FROM identity_relevant_gid AS scope
-    JOIN variant_groups AS owner ON owner.source_gid=scope.gid
-    JOIN variant_reviews AS review ON review.group_id=owner.id
-   WHERE review.review_type='candidate_identity' AND review.status='pending'
-  UNION
-  SELECT review.id,review.group_id
-    FROM identity_relevant_gid AS scope
-    JOIN variant_reviews AS review ON review.candidate_gid=scope.gid
-   WHERE review.review_type='candidate_identity' AND review.status='pending'
-),
-identity_visible_review_id(review_id) AS MATERIALIZED (
-  SELECT review_id FROM identity_candidate_review_scope
-  UNION
-  SELECT winner.id
-    FROM identity_candidate_review_scope AS candidate
-    JOIN variant_reviews AS winner ON winner.group_id=candidate.group_id
-   WHERE winner.review_type='winner' AND winner.status='pending'
-  UNION
-  SELECT winner.id
-    FROM identity_active_membership AS active
-    JOIN variant_reviews AS winner ON winner.group_id=active.active_group_id
-   WHERE winner.review_type='winner' AND winner.status='pending'
-)
-SELECT review.id AS review_id,
-       CASE WHEN EXISTS (
-              SELECT 1 FROM identity_scoreable_revision_terminals AS scoreable_terminal
-               WHERE scoreable_terminal.gid=grouped.source_gid
-            )
-             AND (review.candidate_gid IS NULL OR EXISTS (
-              SELECT 1 FROM identity_scoreable_revision_terminals AS scoreable_terminal
-               WHERE scoreable_terminal.gid=review.candidate_gid
-             )) THEN 1 ELSE 0 END AS is_visible
-  FROM identity_visible_review_id AS target
-  JOIN variant_reviews AS review ON review.id=target.review_id
-  JOIN variant_groups AS grouped ON grouped.id=review.group_id;
-SQL
-  else
-    cat <<'SQL'
-SELECT review.id AS review_id,
-       CASE WHEN EXISTS (
-              SELECT 1 FROM identity_scoreable_revision_terminals AS scoreable_terminal
-               WHERE scoreable_terminal.gid=grouped.source_gid
-            )
-             AND (review.candidate_gid IS NULL OR EXISTS (
-              SELECT 1 FROM identity_scoreable_revision_terminals AS scoreable_terminal
-               WHERE scoreable_terminal.gid=review.candidate_gid
-             )) THEN 1 ELSE 0 END AS is_visible
-  FROM variant_reviews AS review
-  JOIN variant_groups AS grouped ON grouped.id=review.group_id;
-SQL
-  fi
-  cat <<'SQL'
-
-CREATE TEMP TABLE identity_gid_class(
-  gid INTEGER PRIMARY KEY,
-  class_gid INTEGER NOT NULL,
-  active_group_id INTEGER,
-  class_size INTEGER NOT NULL
-);
-INSERT INTO identity_gid_class(gid,class_gid,active_group_id,class_size)
-SELECT relevant.gid,
-       COALESCE(active.class_gid,revision_projection.terminal_gid,relevant.gid),
-       active.active_group_id,
-       COALESCE(active.class_size,1)
-  FROM identity_relevant_gid AS relevant
-  LEFT JOIN identity_revision_projection AS revision_projection
-    ON revision_projection.revision_gid=relevant.gid
-  LEFT JOIN identity_active_membership AS active
-    ON active.gid=COALESCE(revision_projection.terminal_gid,relevant.gid);
-
-CREATE TEMP TABLE identity_invariant_guard(
-  conflict_count INTEGER NOT NULL CHECK(conflict_count=0)
-);
-INSERT INTO identity_invariant_guard(conflict_count)
-SELECT
-  (SELECT COUNT(*) FROM (
-     SELECT gid FROM identity_active_membership GROUP BY gid HAVING COUNT(*)>1
-   ))
-  + (SELECT COUNT(*) FROM gallery_identity_pairs AS self_pair
-      WHERE self_pair.low_gid=self_pair.high_gid
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-        AND EXISTS (SELECT 1 FROM identity_relevant_gid AS scope
-                     WHERE scope.gid=self_pair.low_gid)
-SQL
-  fi
-  cat <<'SQL'
-     )
-  + (SELECT COUNT(*)
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-      FROM identity_relevant_gid AS scoped_source
-      JOIN variant_groups AS grouped ON grouped.source_gid=scoped_source.gid
-      JOIN variant_reviews AS review ON review.group_id=grouped.id
-SQL
-  else
-    cat <<'SQL'
-      FROM variant_reviews AS review
-      JOIN variant_groups AS grouped ON grouped.id=review.group_id
-SQL
-  fi
-  cat <<'SQL'
-      WHERE review.review_type='candidate_identity'
-        AND grouped.source_gid=review.candidate_gid
-        AND review.status='pending'
-        AND review.superseded_at IS NULL
-SQL
-  if [[ "${identity_scope}" == publish ]]; then
-    cat <<'SQL'
-        AND EXISTS (SELECT 1 FROM variant_publish_scope_gid AS scope
-                     WHERE scope.gid=grouped.source_gid
-                        OR scope.gid=review.candidate_gid)
-SQL
-  fi
-  cat <<'SQL'
-        AND NOT EXISTS (
-          SELECT 1
-            FROM identity_revision_projection AS source_revision
-            JOIN identity_revision_projection AS candidate_revision
-              ON candidate_revision.component_gid=source_revision.component_gid
-           WHERE source_revision.revision_gid=grouped.source_gid
-             AND candidate_revision.revision_gid=review.candidate_gid))
-  + (SELECT COUNT(*)
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-       FROM identity_relevant_gid AS scoped_low
-       CROSS JOIN gallery_identity_pairs AS pair
-SQL
-  else
-    cat <<'SQL'
-       FROM gallery_identity_pairs AS pair
-SQL
-  fi
-  cat <<'SQL'
-      JOIN variant_reviews AS review ON review.id=pair.current_review_id
-      JOIN identity_gid_class AS low_class ON low_class.gid=pair.low_gid
-      JOIN identity_gid_class AS high_class ON high_class.gid=pair.high_gid
-      LEFT JOIN identity_revision_projection AS low_revision
-        ON low_revision.revision_gid=pair.low_gid
-      LEFT JOIN identity_revision_projection AS high_revision
-        ON high_revision.revision_gid=pair.high_gid
-      WHERE ((review.decision='different_book'
-              AND low_class.class_gid=high_class.class_gid)
-          OR (review.decision='same_book'
-              AND low_class.class_gid<>high_class.class_gid))
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-        AND pair.low_gid=scoped_low.gid
-SQL
-  fi
-  cat <<'SQL'
-        AND NOT (low_revision.component_gid IS NOT NULL
-                 AND low_revision.component_gid=high_revision.component_gid))
-  + (SELECT COUNT(*) FROM (
-       SELECT MIN(low_class.class_gid,high_class.class_gid) AS low_class_gid,
-              MAX(low_class.class_gid,high_class.class_gid) AS high_class_gid
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-         FROM identity_relevant_gid AS scoped_low
-         CROSS JOIN gallery_identity_pairs AS pair
-SQL
-  else
-    cat <<'SQL'
-         FROM gallery_identity_pairs AS pair
-SQL
-  fi
-  cat <<'SQL'
-         JOIN variant_reviews AS review ON review.id=pair.current_review_id
-         JOIN identity_gid_class AS low_class ON low_class.gid=pair.low_gid
-         JOIN identity_gid_class AS high_class ON high_class.gid=pair.high_gid
-         LEFT JOIN identity_revision_projection AS low_revision
-           ON low_revision.revision_gid=pair.low_gid
-         LEFT JOIN identity_revision_projection AS high_revision
-           ON high_revision.revision_gid=pair.high_gid
-        WHERE low_class.class_gid<>high_class.class_gid
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-          AND pair.low_gid=scoped_low.gid
-SQL
-  fi
-  cat <<'SQL'
-          AND NOT (low_revision.component_gid IS NOT NULL
-                   AND low_revision.component_gid=high_revision.component_gid)
-        GROUP BY 1,2
-       HAVING COUNT(DISTINCT review.decision)>1
-     ));
-
-CREATE TEMP TABLE identity_class_pair(
-  low_class_gid INTEGER NOT NULL,
-  high_class_gid INTEGER NOT NULL,
-  decision TEXT NOT NULL,
-  supporting_review_id INTEGER NOT NULL,
-  PRIMARY KEY(low_class_gid,high_class_gid)
-);
-INSERT INTO identity_class_pair(
-  low_class_gid,high_class_gid,decision,supporting_review_id
-)
-SELECT MIN(low_class.class_gid,high_class.class_gid),
-       MAX(low_class.class_gid,high_class.class_gid),
-       'different_book', MIN(pair.current_review_id)
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-  FROM identity_relevant_gid AS scoped_low
-  CROSS JOIN gallery_identity_pairs AS pair
-SQL
-  else
-    cat <<'SQL'
-  FROM gallery_identity_pairs AS pair
-SQL
-  fi
-  cat <<'SQL'
-  JOIN variant_reviews AS review ON review.id=pair.current_review_id
-  JOIN identity_gid_class AS low_class ON low_class.gid=pair.low_gid
-  JOIN identity_gid_class AS high_class ON high_class.gid=pair.high_gid
-  LEFT JOIN identity_revision_projection AS low_revision
-    ON low_revision.revision_gid=pair.low_gid
-  LEFT JOIN identity_revision_projection AS high_revision
-    ON high_revision.revision_gid=pair.high_gid
- WHERE review.status='resolved' AND review.decision='different_book'
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-   AND pair.low_gid=scoped_low.gid
-SQL
-  fi
-  cat <<'SQL'
-   AND low_class.class_gid<>high_class.class_gid
-   AND NOT (low_revision.component_gid IS NOT NULL
-            AND low_revision.component_gid=high_revision.component_gid)
- GROUP BY 1,2;
-
-CREATE TEMP TABLE identity_pending_candidate AS
-SELECT classified.*,
-       CASE WHEN classified.implied_decision IS NULL THEN
-         ROW_NUMBER() OVER (
-           PARTITION BY classified.low_class_gid,classified.high_class_gid
-           ORDER BY classified.is_visible DESC,
-                    classified.owner_is_active DESC,classified.review_id
-         )
-       END AS rank
-  FROM (
-    SELECT review.id AS review_id, review.group_id,
-           grouped.source_gid, review.candidate_gid,
-           MIN(source_class.class_gid,candidate_class.class_gid) AS low_class_gid,
-           MAX(source_class.class_gid,candidate_class.class_gid) AS high_class_gid,
-           source_class.class_size AS source_class_size,
-           candidate_class.class_size AS candidate_class_size,
-           CASE WHEN owner.identity_active=1 THEN 1 ELSE 0 END AS owner_is_active,
-           visibility.is_visible,
-           CASE
-             WHEN source_class.class_gid=candidate_class.class_gid
-               THEN 'same_book'
-             WHEN class_pair.decision='different_book'
-               THEN 'different_book'
-             ELSE NULL
-           END AS implied_decision,
-           CASE
-             WHEN source_class.class_gid=candidate_class.class_gid THEN (
-               SELECT MIN(pair.current_review_id)
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-                 FROM identity_gid_class AS support_low
-                 CROSS JOIN gallery_identity_pairs AS pair
-                 JOIN variant_reviews AS support ON support.id=pair.current_review_id
-                 JOIN identity_gid_class AS support_high ON support_high.gid=pair.high_gid
-                WHERE pair.low_gid=support_low.gid
-                  AND support.decision='same_book'
-                  AND support_low.class_gid=source_class.class_gid
-                  AND support_high.class_gid=source_class.class_gid
-SQL
-  else
-    cat <<'SQL'
-                 FROM gallery_identity_pairs AS pair
-                 JOIN variant_reviews AS support ON support.id=pair.current_review_id
-                 JOIN identity_gid_class AS support_low ON support_low.gid=pair.low_gid
-                 JOIN identity_gid_class AS support_high ON support_high.gid=pair.high_gid
-                WHERE support.decision='same_book'
-                  AND support_low.class_gid=source_class.class_gid
-                  AND support_high.class_gid=source_class.class_gid
-SQL
-  fi
-  cat <<'SQL'
-             )
-             ELSE class_pair.supporting_review_id
-           END AS supporting_review_id
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-      FROM identity_review_visibility AS scoped_review
-      CROSS JOIN variant_reviews AS review
-SQL
-  else
-    cat <<'SQL'
-      FROM variant_reviews AS review
-SQL
-  fi
-  cat <<'SQL'
-      JOIN variant_groups AS grouped ON grouped.id=review.group_id
-      JOIN variant_groups AS owner ON owner.id=review.group_id
-      JOIN identity_gid_class AS source_class ON source_class.gid=grouped.source_gid
-      JOIN identity_gid_class AS candidate_class ON candidate_class.gid=review.candidate_gid
-      JOIN identity_review_visibility AS visibility
-        ON visibility.review_id=review.id
-      LEFT JOIN identity_class_pair AS class_pair
-        ON class_pair.low_class_gid=MIN(source_class.class_gid,candidate_class.class_gid)
-       AND class_pair.high_class_gid=MAX(source_class.class_gid,candidate_class.class_gid)
-     WHERE review.review_type='candidate_identity' AND review.status='pending'
-SQL
-  if [[ "${identity_scope}" == candidate || "${identity_scope}" == reuse ]]; then
-    cat <<'SQL'
-       AND scoped_review.review_id=review.id
-SQL
-  fi
-  cat <<'SQL'
-  ) AS classified;
-
-CREATE TEMP TABLE identity_actionable_review(
-  review_id INTEGER PRIMARY KEY,
-  low_class_gid INTEGER NOT NULL,
-  high_class_gid INTEGER NOT NULL
-);
-INSERT INTO identity_actionable_review(review_id,low_class_gid,high_class_gid)
-SELECT review_id,low_class_gid,high_class_gid
-  FROM identity_pending_candidate
- WHERE implied_decision IS NULL AND is_visible=1 AND rank=1;
-
-CREATE TEMP TABLE identity_affected_group(
-  group_id INTEGER PRIMARY KEY,
-  prior_review_state TEXT NOT NULL
-);
-INSERT OR IGNORE INTO identity_affected_group(group_id,prior_review_state)
-SELECT DISTINCT classes.active_group_id,grouped.review_state
-  FROM identity_pending_candidate AS pending
-  JOIN identity_gid_class AS classes
-    ON classes.class_gid IN (pending.low_class_gid,pending.high_class_gid)
-  JOIN variant_groups AS grouped ON grouped.id=classes.active_group_id
- WHERE classes.active_group_id IS NOT NULL;
-INSERT OR IGNORE INTO identity_affected_group(group_id,prior_review_state)
-SELECT pending.group_id,grouped.review_state
-  FROM identity_pending_candidate AS pending
-  JOIN variant_groups AS grouped ON grouped.id=pending.group_id;
-
-UPDATE variant_reviews AS review
-   SET superseded_at=COALESCE(review.superseded_at,
-                             strftime('%Y-%m-%dT%H:%M:%SZ','now')),
-       evidence_json=json_set(
-         review.evidence_json,'$.identity_projection',json(
-           (SELECT json_object(
-             'reason',CASE
-               WHEN pending.implied_decision='same_book' THEN 'same_class'
-               WHEN pending.implied_decision='different_book' THEN 'known_different_book'
-               ELSE 'duplicate_class_pair' END,
-             'implied_decision',pending.implied_decision,
-             'supporting_review_id',pending.supporting_review_id,
-             'representative_review_id',CASE
-               WHEN pending.implied_decision IS NULL THEN (
-                 SELECT actionable.review_id
-                   FROM identity_actionable_review AS actionable
-                  WHERE actionable.low_class_gid=pending.low_class_gid
-                    AND actionable.high_class_gid=pending.high_class_gid
-               ) ELSE NULL END
-           ) FROM identity_pending_candidate AS pending
-              WHERE pending.review_id=review.id)))
- WHERE review.id IN (
-   SELECT review_id FROM identity_pending_candidate
-    WHERE is_visible=1
-      AND (implied_decision IS NOT NULL OR rank>1)
- )
-   AND (
-     review.superseded_at IS NULL
-     OR json_extract(review.evidence_json,'$.identity_projection') IS NOT json(
-       (SELECT json_object(
-         'reason',CASE
-           WHEN pending.implied_decision='same_book' THEN 'same_class'
-           WHEN pending.implied_decision='different_book' THEN 'known_different_book'
-           ELSE 'duplicate_class_pair' END,
-         'implied_decision',pending.implied_decision,
-         'supporting_review_id',pending.supporting_review_id,
-         'representative_review_id',CASE
-           WHEN pending.implied_decision IS NULL THEN (
-             SELECT actionable.review_id
-               FROM identity_actionable_review AS actionable
-              WHERE actionable.low_class_gid=pending.low_class_gid
-                AND actionable.high_class_gid=pending.high_class_gid
-           ) ELSE NULL END
-       ) FROM identity_pending_candidate AS pending
-          WHERE pending.review_id=review.id))
-   );
-
-UPDATE variant_reviews
-   SET superseded_at=NULL,
-       evidence_json=json_remove(evidence_json,'$.identity_projection')
- WHERE id IN (SELECT review_id FROM identity_actionable_review)
-   AND (superseded_at IS NOT NULL
-        OR json_type(evidence_json,'$.identity_projection') IS NOT NULL);
-
 CREATE TEMP TABLE identity_group_review_state(
   group_id INTEGER PRIMARY KEY,
   review_state TEXT NOT NULL CHECK(review_state IN (
     'none','candidate_pending','winner_pending'))
 );
-WITH identity_review_state_scope(group_id) AS MATERIALIZED (
-  SELECT group_id FROM identity_affected_group
+INSERT OR IGNORE INTO identity_relevant_gid(gid)
+${gid_source};
 SQL
-  if [[ "${identity_scope}" == publish ]]; then
-    cat <<'SQL'
-  UNION
-  SELECT owner_group_id FROM variant_publish_component_owner
+  if [[ "${scope}" == publish ]]; then
+    heredoc_print <<'SQL'
+DELETE FROM identity_relevant_gid
+ WHERE gid NOT IN (SELECT gid FROM variant_publish_scope_gid);
+-- Refresh the owners even if they have no candidate review. This extra
+-- scope alone must never schedule an evaluation.
+INSERT OR IGNORE INTO identity_group_review_state(group_id,review_state)
+SELECT owner_group_id,'none' FROM variant_publish_component_owner;
 SQL
   fi
-  cat <<'SQL'
-)
-INSERT INTO identity_group_review_state(group_id,review_state)
-SELECT grouped.id,
-       CASE
-         WHEN EXISTS (
-           SELECT 1 FROM identity_actionable_review AS actionable
-            JOIN identity_gid_class AS member_class
-              ON member_class.class_gid IN (
-                   actionable.low_class_gid,actionable.high_class_gid)
-           WHERE member_class.active_group_id=grouped.id
-         ) OR EXISTS (
-           SELECT 1 FROM variant_reviews AS owned
-            JOIN identity_actionable_review AS owned_action
-              ON owned_action.review_id=owned.id
-           WHERE owned.group_id=grouped.id
-         ) THEN 'candidate_pending'
-         WHEN EXISTS (
-           SELECT 1 FROM variant_reviews AS winner
-            JOIN identity_review_visibility AS visibility
-              ON visibility.review_id=winner.id
-           WHERE winner.group_id=grouped.id
-             AND winner.review_type='winner'
-             AND winner.status='pending'
-             AND winner.superseded_at IS NULL
-             AND grouped.desired_rating=11
-             AND visibility.is_visible=1
-         ) THEN 'winner_pending'
-         ELSE 'none' END
-  FROM identity_review_state_scope AS target
-  JOIN variant_groups AS grouped ON grouped.id=target.group_id;
 
-UPDATE variant_groups AS grouped
-   SET review_state=projected.review_state,
-       updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
-  FROM identity_group_review_state AS projected
- WHERE projected.group_id=grouped.id
-   AND grouped.review_state<>projected.review_state;
-
--- Only an actual candidate-block transition needs a fresh evaluation.  The
--- pending projection intentionally includes superseded reviews so an
--- ungroup can reopen them, but stable superseded evidence must not keep
--- scheduling the same groups forever.
-CREATE TEMP TABLE identity_evaluation_due_group(
-  group_id INTEGER PRIMARY KEY
-);
-INSERT INTO identity_evaluation_due_group(group_id)
-SELECT affected.group_id
-  FROM identity_affected_group AS affected
-  JOIN variant_groups AS grouped ON grouped.id=affected.group_id
- WHERE affected.prior_review_state='candidate_pending'
-   AND grouped.identity_active=1
-   AND grouped.desired_rating=11
-   AND grouped.review_state='none';
-
-UPDATE variant_jobs
-   SET priority=MAX(priority,1000),
-       available_at=strftime('%Y-%m-%dT%H:%M:%SZ','now'),
-       updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
- WHERE job_type='evaluate' AND status='queued'
-   AND (priority<1000
-        OR available_at>strftime('%Y-%m-%dT%H:%M:%SZ','now'))
-   AND group_id IN (SELECT group_id FROM identity_evaluation_due_group);
-INSERT OR IGNORE INTO variant_jobs(job_type,group_id,source_gid,priority,status)
-SELECT 'evaluate',due.group_id,grouped.source_gid,1000,'queued'
-  FROM identity_evaluation_due_group AS due
-  JOIN variant_groups AS grouped ON grouped.id=due.group_id;
+  # Include superseded rows so that ungroup can restore a pending review.
+  heredoc_print <<SQL
+CREATE TEMP TABLE identity_review_input AS
+SELECT review.id AS review_id,review.review_type,review.group_id,
+       grouped.source_gid,review.candidate_gid,review.superseded_at,
+       grouped.identity_active AS owner_is_active,
+       CASE WHEN EXISTS (
+              SELECT 1 FROM identity_scoreable_revision_terminals AS scoreable_terminal
+               WHERE scoreable_terminal.gid=grouped.source_gid
+            )
+             AND (review.candidate_gid IS NULL OR EXISTS (
+              SELECT 1 FROM identity_scoreable_revision_terminals AS scoreable_terminal
+               WHERE scoreable_terminal.gid=review.candidate_gid
+             )) THEN 1 ELSE 0 END AS is_visible
+  FROM ${review_source}
+  JOIN variant_groups AS grouped ON grouped.id=review.group_id
+ WHERE review.status='pending';
 SQL
+}
+
+# Run inside BEGIN IMMEDIATE. The caller can seed identity_reconcile_extra_gid
+# with endpoints that have no review or pair yet.
+variants_identity_reconcile_sql() {
+  local scope="${1:-global}" step sql
+  variants_identity_revision_sql "${scope}" || return
+  variants_identity_inputs_sql "${scope}" || return
+  for step in class_pairs reconcile; do
+    if ! sql="$(<"${VARIANTS_IDENTITY_SQL_DIR}/${step}.sql")" || [[ -z "${sql}" ]]; then
+      log_err "Cannot load identity reconciliation step ${step}."
+      return 1
+    fi
+    printf '%s\n' "${sql}"
+  done
 }
 
 # Winner decisions change canonical state but not identity classes or class-pair
@@ -1190,7 +664,7 @@ variants_ungroup() (
   local force="$1"
   shift
   local gids=("$@")
-  local gid gids_json unique_count preflight result answer lock_fd
+  local gid gids_json unique_count preflight result answer lock_fd reconcile_sql
 
   ((${#gids[@]} > 0)) || {
     log_err "ungroup requires at least one GID."
@@ -1288,6 +762,7 @@ variants_ungroup() (
     esac
   fi
 
+  reconcile_sql="$(variants_identity_reconcile_sql global)" || return
   result="$(db_write \
     ".parameter set :gids $(db_parameter_text "${gids_json}")" \
     ".parameter set :priority ${VARIANTS_EXPLICIT_FEEDBACK_PRIORITY}" \
@@ -1542,7 +1017,7 @@ variants_ungroup() (
        SELECT 'discover',new_group_id,gid,:priority,'queued'
          FROM identity_reset_source;
 
-     $(variants_identity_reconcile_sql)
+     ${reconcile_sql}
 
      SELECT json_object(
        'ungrouped',json('true'),'gids',json(:gids),

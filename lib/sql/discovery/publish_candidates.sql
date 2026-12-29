@@ -1,21 +1,11 @@
 -- Apply known identity decisions to gallery_variants for :group_id and :revision.
 -- Use variant_publish_context, variant_publish_candidates, and
--- variant_publish_revision_projection with identity_gid_class,
--- identity_revision_projection, and identity_class_pair.
+-- variant_publish_revision_projection, identity_gid_class, and identity_class_pair.
 -- Create variant_publish_identity and variant_publish_identity_guard.
 
 CREATE TEMP TABLE variant_publish_identity AS
   SELECT candidate.gid,
-         CASE WHEN source_class.class_gid=candidate_class.class_gid THEN (
-           SELECT MIN(pair.current_review_id)
-             FROM gallery_identity_pairs AS pair
-             JOIN variant_reviews AS support ON support.id=pair.current_review_id
-             JOIN identity_gid_class AS support_low ON support_low.gid=pair.low_gid
-             JOIN identity_gid_class AS support_high ON support_high.gid=pair.high_gid
-            WHERE support.decision='same_book'
-              AND support_low.class_gid=source_class.class_gid
-              AND support_high.class_gid=source_class.class_gid
-         ) ELSE class_pair.supporting_review_id END AS current_review_id,
+         class_pair.supporting_review_id AS current_review_id,
          CASE WHEN source_class.class_gid=candidate_class.class_gid
               THEN 'same_book' ELSE class_pair.decision END AS decision,
          review.resolved_at,
@@ -24,30 +14,16 @@ CREATE TEMP TABLE variant_publish_identity AS
     JOIN variant_groups AS grouped ON grouped.id = :group_id
     JOIN identity_gid_class AS source_class ON source_class.gid=grouped.source_gid
     JOIN identity_gid_class AS candidate_class ON candidate_class.gid=candidate.gid
-    LEFT JOIN identity_revision_projection AS source_revision
-      ON source_revision.revision_gid=grouped.source_gid
-    LEFT JOIN identity_revision_projection AS candidate_revision
-      ON candidate_revision.revision_gid=candidate.gid
     LEFT JOIN identity_class_pair AS class_pair
       ON class_pair.low_class_gid=MIN(source_class.class_gid,candidate_class.class_gid)
      AND class_pair.high_class_gid=MAX(source_class.class_gid,candidate_class.class_gid)
-    LEFT JOIN variant_reviews AS review ON review.id=CASE
-      WHEN source_class.class_gid=candidate_class.class_gid THEN (
-        SELECT MIN(pair.current_review_id)
-          FROM gallery_identity_pairs AS pair
-          JOIN variant_reviews AS support ON support.id=pair.current_review_id
-          JOIN identity_gid_class AS support_low ON support_low.gid=pair.low_gid
-          JOIN identity_gid_class AS support_high ON support_high.gid=pair.high_gid
-         WHERE support.decision='same_book'
-           AND support_low.class_gid=source_class.class_gid
-           AND support_high.class_gid=source_class.class_gid
-      ) ELSE class_pair.supporting_review_id END
+    LEFT JOIN variant_reviews AS review ON review.id=class_pair.supporting_review_id
    WHERE candidate.gid <> grouped.source_gid
      -- A provider-declared uploader-revision component is one identity
      -- unit, not a manual same-book decision. Cross-component identity
      -- decisions remain represented by the class-pair projection.
-     AND NOT (source_revision.component_gid IS NOT NULL
-              AND source_revision.component_gid=candidate_revision.component_gid)
+     AND NOT (source_class.component_gid IS NOT NULL
+              AND source_class.component_gid=candidate_class.component_gid)
      AND (source_class.class_gid=candidate_class.class_gid
           OR class_pair.decision='different_book');
 -- A stored same-book decision must already have merged active groups.

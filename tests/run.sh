@@ -3223,6 +3223,60 @@ EOF
 		<<<"${body}" >/dev/null || return 1
 }
 
+test_variant_identity_reconciliation_preserves_pair_evidence() {
+	command -v sqlite3 >/dev/null || return 0
+	local prepare finish global resolve inspect scoped full
+	prepare_variant_runtime_test identity-pair-evidence || return 1
+	# Class 101 has two supporting reviews. Class 102 has no manual review.
+	db_write "INSERT INTO galleries(gid,token,title,tags,file_count,favorite_count,rating_count)
+		SELECT gid,'token-'||gid,'Member '||gid,json_array('language:chinese','other:tankoubon'),10,1,1
+		FROM (SELECT 103 AS gid UNION ALL SELECT 104 UNION ALL SELECT 105);
+		INSERT INTO variant_groups(id,source_gid,desired_rating,review_state)
+		VALUES(701,101,11,'candidate_pending'),(702,102,11,'candidate_pending');
+		INSERT INTO gallery_variants(group_id,gid,membership_state,decision_source,evidence_json)
+		SELECT CASE WHEN gid IN (101,103,105) THEN 701 ELSE 702 END,gid,'confirmed','automatic','{}'
+		  FROM galleries WHERE gid BETWEEN 101 AND 105;
+		WITH reviews(id,owner,gid,decision) AS (VALUES
+			(31,701,103,'same_book'),(11,701,105,'same_book'),
+			(12,702,105,NULL),(41,701,103,NULL),(42,702,101,NULL),(43,702,104,NULL))
+		INSERT INTO variant_reviews(id,review_type,group_id,candidate_gid,policy_revision_id,
+			matching_revision,evidence_json,choices_json,status,decision,resolved_at)
+		SELECT r.id,'candidate_identity',owner,gid,p.id,${VARIANTS_MATCHING_REVISION},
+		       '{}',json_array(g.source_gid,gid),
+		       CASE WHEN decision IS NULL THEN 'pending' ELSE 'resolved' END,
+		       decision,CASE WHEN decision IS NOT NULL THEN '2026-01-01T00:00:00Z' END
+		  FROM reviews r JOIN variant_groups g ON g.id=owner
+		  JOIN variant_policy_revisions p ON p.is_active=1;
+		INSERT INTO gallery_identity_pairs VALUES(101,103,31),(101,105,11);" || return 1
+
+	prepare="$(variants_identity_reconcile_sql candidate)" || return 1
+	finish="$(variants_identity_reconcile_sql reuse)" || return 1
+	global="$(variants_identity_reconcile_sql global)" || return 1
+	# The GIDs (102,105) map to the classes (102,101) in reverse order.
+	resolve="UPDATE variant_reviews SET status='resolved',decision='different_book',
+		resolved_at='2026-01-02T00:00:00Z' WHERE id=12;
+		INSERT INTO gallery_identity_pairs VALUES(102,105,12);"
+	inspect="SELECT id,superseded_at IS NOT NULL,
+		json_extract(evidence_json,'$.identity_projection.implied_decision'),
+		json_extract(evidence_json,'$.identity_projection.supporting_review_id')
+		FROM variant_reviews WHERE status='pending' ORDER BY id;
+		SELECT id,review_state FROM variant_groups ORDER BY id;
+		SELECT group_id,priority FROM variant_jobs WHERE job_type='evaluate' ORDER BY group_id;"
+	# Start both paths with the same data and apply the same decision.
+	scoped="$(db_write '.parameter set :review_id 12' \
+		"BEGIN IMMEDIATE; ${prepare} ${resolve} ${finish} ${inspect} ROLLBACK;")" || return 1
+	full="$(db_write "BEGIN IMMEDIATE; ${global} ${resolve} ${global} ${inspect} ROLLBACK;")" || return 1
+	assert_eq "${full}" "${scoped}" || return 1
+	assert_eq $'41|1|same_book|11\n42|1|different_book|12\n43|1|same_book|\n701|none\n702|none\n701|1000\n702|1000' "${scoped}" || return 1
+
+	# Reject a conflict even when no valid review supports the class pair.
+	assert_failure db_write "BEGIN IMMEDIATE; ${resolve}
+		UPDATE variant_reviews SET decision='same_book' WHERE id=12;
+		${global} COMMIT;" >/dev/null 2>&1 || return 1
+	assert_eq 'pending|2' "$(db_query "SELECT status,(SELECT COUNT(*) FROM gallery_identity_pairs)
+		FROM variant_reviews WHERE id=12;")"
+}
+
 test_variant_identity_reconciliation_collapses_and_reopens_class_pairs() {
 	command -v sqlite3 >/dev/null || return 0
 	local class_a class_b historical representative hidden reopen_review output repeat before after after_repeat job_stamp status=0
@@ -5692,6 +5746,7 @@ test_variant_identity_publish_review_state_matches_global_projection() {
 		 $(variants_identity_reconcile_sql publish)
 		 INSERT INTO variant_publish_component_owner VALUES
 		   (101,700),(102,702),(104,703);
+		 UPDATE variant_groups SET review_state='candidate_pending' WHERE id=703;
 		 $(variants_identity_reconcile_sql publish)
 		 SELECT grouped.id||'|'||local.review_state
 		   FROM identity_group_review_state local
@@ -5706,7 +5761,9 @@ test_variant_identity_publish_review_state_matches_global_projection() {
 	mismatch="$(tail -n 1 <<<"${state_rows}")"
 	state_rows="$(sed '$d' <<<"${state_rows}")"
 	assert_eq $'700|candidate_pending\n701|candidate_pending\n702|winner_pending\n703|none' "${state_rows}" || return 1
-	assert_eq '0' "${mismatch}"
+	assert_eq '0' "${mismatch}" || return 1
+	# Publication refreshes this owner without a candidate transition.
+	assert_eq '0' "$(db_query "SELECT COUNT(*) FROM variant_jobs WHERE group_id=703 AND job_type='evaluate';")"
 }
 
 test_variant_discovery_auto_same_book_and_child_canonical() {
@@ -10186,6 +10243,7 @@ run_test 'candidate reviews list frozen cards, merge same-book groups, and persi
 run_test 'candidate resolution reaches inactive review owners and preserves unrelated classes' test_variant_candidate_resolution_reaches_inactive_owner_and_preserves_unrelated_class
 run_test 'review projection preserves revision readiness and active-owner precedence' test_variant_review_projection_preserves_revision_readiness_and_owner_precedence
 run_test 'review-resolve API accepts historical winner GIDs after terminal normalization' test_review_resolve_api_accepts_normalized_winner_gid
+run_test 'identity reconciliation preserves pair evidence and rejects unsupported conflicts' test_variant_identity_reconciliation_preserves_pair_evidence
 run_test 'identity reconciliation collapses class-pair work and reopens it after ungroup' test_variant_identity_reconciliation_collapses_and_reopens_class_pairs
 run_test 'identity reconciliation reduces a six-by-twenty-six raw queue to class pairs' test_variant_identity_reconciliation_reduces_six_by_twenty_six_queue
 run_test 'identity reconciliation preserves an unknown review owned by an inactive group' test_variant_identity_reconciliation_preserves_unknown_review_from_inactive_owner
