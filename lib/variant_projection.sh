@@ -178,7 +178,7 @@ WITH RECURSIVE revision_seed(gid) AS MATERIALIZED (
     JOIN galleries AS gallery ON gallery.gid=CAST(requested.value AS INTEGER)
 ),
 SQL
-  variants_revision_projection_sql chain members
+  variants_revision_projection_sql chain "${1:-members}"
 }
 
 # Use the same inputs for the queue's revision walk and both review reads.

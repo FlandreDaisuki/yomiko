@@ -546,10 +546,15 @@ required Manga plus Chinese tankoubon scope, sends `f_cats=1019`, and searches
 normal and expunged results separately. Gdata still validates exact category
 `Manga` before metadata enters the database, but category is omitted from all
 normalized and public/database metadata shapes.
-Search, `gdata`, and popularity work use durable bounded continuations. Only a
-complete staged snapshot is published: remote gallery metadata is upserted
-without changing local archive/feedback fields, then all affected revision
-components are validated in one publication transaction. `first` is supporting
+Search, `gdata`, and popularity work use durable bounded continuations.
+Before publication, discovery checks staged data and stored references in
+one read transaction. It follows revision chains from complete candidates.
+If a check fails, the worker uses the reason and count from the same query.
+After a write rollback, the worker checks the snapshot again.
+
+Publication updates remote gallery metadata and preserves local archive
+and feedback fields. It checks all affected revision components in the
+same write transaction. `first` is supporting
 consistency evidence, not a chain identifier; only a unique token-validated
 terminal enters the shared `scoreable_revision_terminals` projection. Malformed,
 incomplete, cyclic, branching, or multi-terminal components roll back the
@@ -904,6 +909,11 @@ Each operation defines its initial GIDs in `revision_seed(gid)`. Keep the
 selection rules with the operation. Status and list share the query that
 reads `:requested_gids`. Publication and candidate decisions use their
 existing scope tables.
+
+`gallery-status` stores one row per revision in the temporary table
+`status_revisions`. The identity and archive queries read this table in
+the same transaction. The input list determines the output order and
+preserves duplicate and unknown GIDs.
 
 `variants_revision_projection_sql` follows matching GIDs and tokens in both
 directions. Only `parent` and `current` connect revisions. The `chain` option

@@ -288,18 +288,29 @@ assert_fresh_retry_seed() {
 run_blocked_case() {
   local kind="$1"
   local owner='fault-owner'
-  local tuple group_id job_id run_id before after reason status
+  local tuple group_id job_id run_id before after block status result
+  local reason="${kind}" count=1
   new_database "blocked-${kind}"
   seed_live_projection
   tuple="$(new_discovery_run "${owner}")"
   IFS='|' read -r group_id job_id run_id owner <<<"${tuple}"
 
   case "${kind}" in
+  provider_errors)
+    reason=reference_incomplete
+    count=2
+    db_write "INSERT INTO variant_discovery_candidates(run_id,gid,token,matching_revision,state)
+      VALUES (${run_id},910001,'fault-source-token',${VARIANTS_MATCHING_REVISION},'error'),
+             (${run_id},910002,'fault-terminal-token',${VARIANTS_MATCHING_REVISION},'error');"
+    ;;
   reference_incomplete)
+    # Missing references without a provider error count as one blocked run.
     stage_candidate "${run_id}" 910001 fault-source-token \
       '[{"kind":"seed","gid":910001}]' 'Missing reference' \
       '["language:chinese","other:tankoubon"]' \
       '{"favorite_count":3,"rating_count":7}' NULL NULL NULL NULL 910099 missing-token
+    stage_candidate "${run_id}" 910002 fault-terminal-token \
+      '[{"kind":"search"}]' 'Another missing reference' '[]' '{}' NULL NULL NULL NULL 910098 missing-token
     ;;
   scope_incomplete)
     stage_candidate "${run_id}" 910001 fault-source-token \
@@ -312,10 +323,14 @@ run_blocked_case() {
       '{"favorite_count":4,"rating_count":8}' NULL NULL 910001 fault-source-token NULL NULL
     ;;
   scoring_input_incomplete)
+    # Both components lack scores. The second also lacks scope tags.
+    count=2
     stage_candidate "${run_id}" 910001 fault-source-token \
       '[{"kind":"seed","gid":910001}]' 'Null score' \
       '["language:chinese","other:tankoubon"]' \
       '{"favorite_count":null,"rating_count":7}' NULL NULL NULL NULL NULL NULL
+    stage_candidate "${run_id}" 910002 fault-terminal-token \
+      '[{"kind":"uploader_revision"}]' 'Missing score and tags' '[]' '{}' NULL NULL NULL NULL NULL NULL
     ;;
   token_mismatch)
     stage_candidate "${run_id}" 910001 fault-source-token \
@@ -349,7 +364,8 @@ run_blocked_case() {
       'Branch child two' '["language:chinese","other:tankoubon"]' \
       '{"favorite_count":5,"rating_count":9}' NULL NULL 910001 fault-source-token NULL NULL
     ;;
-  relation_conflict)
+  relation_conflict|stored_first)
+    reason=relation_conflict
     stage_candidate "${run_id}" 910001 fault-source-token \
       '[{"kind":"seed","gid":910001}]' 'Conflict source' \
       '["language:chinese","other:tankoubon"]' \
@@ -359,10 +375,16 @@ run_blocked_case() {
       '[{"kind":"uploader_revision","from_gid":910001,"relation":"current"}]' \
       'Conflict current' '["language:chinese","other:tankoubon"]' \
       '{"favorite_count":4,"rating_count":8}' NULL NULL NULL NULL NULL NULL
-    stage_candidate "${run_id}" 910003 fault-first-token \
-      '[{"kind":"uploader_revision","from_gid":910001,"relation":"first"}]' \
-      'Conflict first' '["language:chinese","other:tankoubon"]' \
-      '{"favorite_count":5,"rating_count":9}' NULL NULL NULL NULL NULL NULL
+    if [[ "${kind}" == stored_first ]]; then
+      # The target exists outside all chains reached from the staged GIDs.
+      db_write "INSERT INTO galleries(gid,token,title,tags)
+        VALUES(910003,'fault-first-token','Stored first','[]');"
+    else
+      stage_candidate "${run_id}" 910003 fault-first-token \
+        '[{"kind":"uploader_revision","from_gid":910001,"relation":"first"}]' \
+        'Conflict first' '["language:chinese","other:tankoubon"]' \
+        '{"favorite_count":5,"rating_count":9}' NULL NULL NULL NULL NULL NULL
+    fi
     ;;
   multiple_terminals)
     stage_candidate "${run_id}" 910001 fault-source-token \
@@ -385,23 +407,20 @@ run_blocked_case() {
   esac
 
   before="$(live_snapshot)"
-  reason="$(variants_discovery_publish_block_reason "${run_id}")"
-  assert_eq "${kind}" "${reason}"
   status=0
-  variants_discovery_publish "${run_id}" "${job_id}" "${group_id}" "${owner}" \
-    >/dev/null 2>&1 || status=$?
-  if [[ "${status}" -eq 0 ]]; then
-    printf 'blocked case unexpectedly published: %s\n' "${kind}" >&2
-    return 1
-  fi
+  block="$(variants_discovery_publish "${run_id}" "${job_id}" "${group_id}" "${owner}")" || status=$?
   assert_eq 76 "${status}"
+  assert_eq "${reason}|${count}" "${block}"
   after="$(live_snapshot)"
   assert_eq "${before}" "${after}"
 
-  variants_discovery_reset_blocked_run "${run_id}" "${job_id}" "${reason}" "${owner}" >/dev/null
+  result="$(variants_worker_handle_discover \
+    "{\"id\":${job_id},\"group_id\":${group_id},\"run_id\":${run_id},\"source_gid\":910001}" "${owner}")"
+  assert_eq "retryable_blocked|${reason}" "$(jq -r '.status+"|"+.blocked_reason' <<<"${result}")"
   assert_eq 0 "$(db_query "SELECT COUNT(*) FROM variant_discovery_candidates
     WHERE run_id=${run_id};")"
-  assert_eq "retryable|seed_refresh|${reason}" "$(db_query "SELECT status || '|' || phase || '|' || last_error
+  assert_eq "retryable|seed_refresh|${reason}|${reason}|${count}" "$(db_query "SELECT
+    status,phase,last_error,blocked_reason,blocked_component_count
     FROM variant_discovery_runs WHERE id=${run_id};")"
   assert_eq '1' "$(db_query "SELECT retry_count FROM variant_discovery_runs WHERE id=${run_id};")"
   assert_eq "queued|${reason}" "$(db_query "SELECT status || '|' || last_error
@@ -413,7 +432,7 @@ run_blocked_case() {
 run_transaction_fault_case() {
   local owner='transaction-owner'
   local tuple group_id job_id run_id before after status
-  local steps="${TEMP_ROOT}/incomplete-steps" evidence fault
+  local steps="${TEMP_ROOT}/incomplete-steps" evidence fault block
   new_database transaction-rollback
   seed_live_projection
   tuple="$(new_discovery_run "${owner}")"
@@ -423,7 +442,6 @@ run_transaction_fault_case() {
     '["language:chinese","other:tankoubon"]' \
     '{"favorite_count":13,"rating_count":17}' NULL NULL NULL NULL \
     910002 fault-terminal-token
-  assert_eq '' "$(variants_discovery_publish_block_reason "${run_id}")"
   before="$(live_snapshot)"
 
   # An empty final step must stop publication before it changes the evidence.
@@ -446,9 +464,11 @@ run_transaction_fault_case() {
         SELECT RAISE(ABORT,'controlled publication fault');
       END;"
     status=0
-    variants_discovery_publish "${run_id}" "${job_id}" "${group_id}" "${owner}" \
-      >/dev/null 2>"${TEMP_ROOT}/transaction-fault.log" || status=$?
+    block="$(variants_discovery_publish "${run_id}" "${job_id}" "${group_id}" "${owner}" \
+      2>"${TEMP_ROOT}/transaction-fault.log")" || status=$?
     assert_eq 76 "${status}"
+    assert_eq 'relation_conflict|1' "${block}"
+    grep -q 'controlled publication fault' "${TEMP_ROOT}/transaction-fault.log"
     assert_eq "${before}" "$(live_snapshot)"
     assert_eq 1 "$(db_query "SELECT COUNT(*) FROM variant_discovery_candidates
       WHERE run_id=${run_id} AND state='complete';")"
@@ -757,8 +777,8 @@ if [[ ! -f "${SCHEMA_SEED_PATH}" ]]; then
 fi
 
 for blocked_kind in \
-  reference_incomplete scope_incomplete scoring_input_incomplete token_mismatch \
-  cycle branch relation_conflict multiple_terminals; do
+  provider_errors reference_incomplete scope_incomplete scoring_input_incomplete token_mismatch \
+  cycle branch relation_conflict stored_first multiple_terminals; do
   run_blocked_case "${blocked_kind}"
 done
 run_transaction_fault_case

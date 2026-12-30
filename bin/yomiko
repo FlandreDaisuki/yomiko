@@ -948,11 +948,25 @@ cmd_gallery_status() {
     committed_archive_gids="$(variants_retention_committed_archive_gids_json)" || exit 4
   fi
 
+  # Keep the revision walk and the status query on the same snapshot.
+  # SQLite can expand a shared CTE at each reference during preparation.
+  local revision_sql
+  revision_sql="$(variants_requested_revisions_sql summary)" || return
   db_query \
     ".parameter set :requested_gids $(db_parameter_text "${requested_gids}")" \
     ".parameter set :committed_archive_gids $(db_parameter_text "${committed_archive_gids}")" \
-    "$(variants_requested_revisions_sql)
-     , requested(position, gid) AS (
+    "BEGIN;
+     CREATE TEMP TABLE status_revisions(
+       revision_gid INTEGER PRIMARY KEY,
+       terminal_gid INTEGER,
+       component_gid INTEGER,
+       ready INTEGER,
+       is_terminal INTEGER
+     );
+     INSERT INTO status_revisions
+     ${revision_sql}
+     SELECT revision_gid,terminal_gid,component_gid,ready,is_terminal FROM revision_projection;" \
+    "WITH requested(position, gid) AS (
        SELECT CAST(key AS INTEGER), CAST(value AS INTEGER)
          FROM json_each(:requested_gids)
      ),
@@ -967,20 +981,20 @@ cmd_gallery_status() {
          FROM galleries AS gallery
      ),
      identity_membership AS (
-       SELECT revision_projection.revision_gid AS gid,
+       SELECT status_revisions.revision_gid AS gid,
               member.group_id,
               MIN(member.gid) OVER (PARTITION BY member.group_id) AS class_gid,
               grouped.desired_rating, grouped.is_active,
               grouped.canonical_gid,
-              revision_projection.terminal_gid
-         FROM revision_projection AS revision_projection
+              status_revisions.terminal_gid
+         FROM status_revisions
          JOIN gallery_variants AS member
-           ON member.gid = revision_projection.terminal_gid
+           ON member.gid = status_revisions.terminal_gid
           AND member.membership_state = 'confirmed'
          JOIN variant_groups AS grouped
            ON grouped.id = member.group_id
           AND grouped.identity_active = 1
-        WHERE revision_projection.ready = 1
+        WHERE status_revisions.ready = 1
        UNION ALL
        -- A blocked or pre-publication revision has no current terminal
        -- projection. Preserve the confirmed identity class as a read-only
@@ -998,21 +1012,21 @@ cmd_gallery_status() {
           AND grouped.identity_active = 1
         WHERE member.membership_state = 'confirmed'
           AND NOT EXISTS (
-            SELECT 1 FROM revision_projection AS revision_projection
-             WHERE revision_projection.revision_gid = member.gid
-               AND revision_projection.ready = 1)
+            SELECT 1 FROM status_revisions
+             WHERE status_revisions.revision_gid = member.gid
+               AND status_revisions.ready = 1)
      ),
      archive_rows AS (
-       SELECT revision_projection.terminal_gid AS gid,
-              revision_projection.component_gid,
-              revision_projection.revision_gid AS archive_gid,
+       SELECT status_revisions.terminal_gid AS gid,
+              status_revisions.component_gid,
+              status_revisions.revision_gid AS archive_gid,
               gallery.file_path,
-              CASE WHEN revision_projection.is_terminal = 1 THEN 0 ELSE 1 END
+              CASE WHEN status_revisions.is_terminal = 1 THEN 0 ELSE 1 END
                 AS archive_rank
-         FROM revision_projection
+         FROM status_revisions
          JOIN galleries AS gallery
-           ON gallery.gid = revision_projection.revision_gid
-        WHERE revision_projection.ready = 1
+           ON gallery.gid = status_revisions.revision_gid
+        WHERE status_revisions.ready = 1
           AND length(COALESCE(gallery.file_path, '')) > 0
      ),
      ranked_archive AS (
@@ -1032,7 +1046,7 @@ cmd_gallery_status() {
               CASE WHEN ranked_archive.archive_gid = scoreable.terminal_gid
                      THEN 1 ELSE 0 END AS is_effective,
               COALESCE(ranked_archive.rank, 0) AS archive_rank
-         FROM revision_projection AS scoreable
+         FROM status_revisions AS scoreable
          LEFT JOIN ranked_archive
            ON ranked_archive.gid = scoreable.terminal_gid
           AND ranked_archive.rank = 1
@@ -1041,15 +1055,15 @@ cmd_gallery_status() {
        UNION ALL
        SELECT member.gid,
               member.gid AS terminal_gid,
-              revision_projection.component_gid,
+              status_revisions.component_gid,
               member.gid AS archive_gid,
               gallery.file_path,
               1 AS is_effective,
               0 AS archive_rank
          FROM gallery_variants AS member
-         JOIN revision_projection
-           ON revision_projection.revision_gid = member.gid
-          AND revision_projection.ready = 0
+         JOIN status_revisions
+           ON status_revisions.revision_gid = member.gid
+          AND status_revisions.ready = 0
          JOIN galleries AS gallery ON gallery.gid = member.gid
         WHERE member.membership_state = 'confirmed'
           AND length(COALESCE(gallery.file_path, '')) > 0
@@ -1191,7 +1205,8 @@ cmd_gallery_status() {
               'local_state_gid', evidence_gid,
               'evidence_kind', evidence_kind
             ))
-       FROM (SELECT * FROM presented ORDER BY position);"
+       FROM (SELECT * FROM presented ORDER BY position);
+     COMMIT;"
 }
 
 # yomiko favorite <gid> <0~9>

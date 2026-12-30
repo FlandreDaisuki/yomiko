@@ -483,302 +483,6 @@ variants_discovery_build_evidence() {
       ORDER BY gid, token;")
 }
 
-# Return the first bounded reason for a staged publication that cannot be
-# committed.  This runs after the publication transaction has rolled back, so
-# it only inspects the durable provider snapshot and never mutates live rows.
-variants_discovery_publish_block_reason() {
-  local run_id="$1"
-  local output_mode="${2:-reason}"
-  db_query \
-    ".parameter set :run_id ${run_id}" \
-    ".parameter set :mode $(db_parameter_text "${output_mode}")" \
-    "WITH candidates AS (
-       SELECT candidate.* FROM variant_discovery_candidates AS candidate
-        WHERE candidate.run_id=:run_id AND candidate.state='complete'
-     ), rows AS (
-       SELECT candidate.gid, candidate.token,
-              json_extract(candidate.gdata_json,'$.first_gid') AS first_gid,
-              json_extract(candidate.gdata_json,'$.first_token') AS first_token,
-              json_extract(candidate.gdata_json,'$.parent_gid') AS parent_gid,
-              json_extract(candidate.gdata_json,'$.parent_token') AS parent_token,
-              json_extract(candidate.gdata_json,'$.current_gid') AS current_gid,
-              json_extract(candidate.gdata_json,'$.current_token') AS current_token,
-              json_extract(candidate.gdata_json,'$.filecount') AS file_count,
-              json_extract(candidate.gdata_json,'$.tags') AS tags,
-              json_extract(candidate.popularity_json,'$.favorite_count') AS favorite_count,
-              json_extract(candidate.popularity_json,'$.rating_count') AS rating_count
-         FROM candidates AS candidate
-       UNION ALL
-       SELECT gallery.gid, gallery.token, gallery.first_gid, gallery.first_token,
-              gallery.parent_gid, gallery.parent_token, gallery.current_gid,
-              gallery.current_token, gallery.file_count, gallery.tags,
-              gallery.favorite_count, gallery.rating_count
-         FROM galleries AS gallery
-        WHERE NOT EXISTS (SELECT 1 FROM candidates AS candidate
-                           WHERE candidate.gid=gallery.gid)
-     ), relation_pairs AS (
-       SELECT gid AS source_gid, 'first' AS relation, first_gid AS target_gid,
-              first_token AS target_token FROM rows
-       UNION ALL SELECT gid, 'parent', parent_gid, parent_token FROM rows
-       UNION ALL SELECT gid, 'current', current_gid, current_token FROM rows
-     ), relation_facts AS (
-       SELECT pair.*,
-              CASE WHEN (pair.target_gid IS NULL) = (pair.target_token IS NULL)
-                   THEN 1 ELSE 0 END AS pair_complete,
-              CASE WHEN pair.target_gid IS NULL THEN 1
-                   WHEN EXISTS (SELECT 1 FROM rows AS target
-                                 WHERE target.gid=pair.target_gid) THEN 1 ELSE 0 END
-                AS target_fetched,
-              CASE WHEN pair.target_gid IS NULL THEN 1
-                   WHEN EXISTS (SELECT 1 FROM rows AS target
-                                 WHERE target.gid=pair.target_gid
-                                   AND target.token IS pair.target_token) THEN 1 ELSE 0 END
-                AS token_matched
-         FROM relation_pairs AS pair
-     ), valid_edges AS (
-       SELECT CASE WHEN relation='parent' THEN target_gid ELSE source_gid END AS from_gid,
-              CASE WHEN relation='parent' THEN source_gid ELSE target_gid END AS to_gid,
-              relation
-         FROM relation_facts
-        WHERE relation IN ('parent','current') AND pair_complete=1
-          AND (target_gid IS NULL OR (target_fetched=1 AND token_matched=1))
-          AND target_gid IS NOT NULL
-     ), undirected(from_gid,to_gid) AS (
-       SELECT from_gid,to_gid FROM valid_edges
-       UNION
-       SELECT to_gid,from_gid FROM valid_edges
-     ), walk(root_gid,gid) AS (
-       SELECT gid,gid FROM rows
-       UNION
-       SELECT walk.root_gid,edge.to_gid
-         FROM walk JOIN undirected AS edge ON edge.from_gid=walk.gid
-     ), component_map AS (
-       SELECT gid,MIN(root_gid) AS component_gid FROM walk GROUP BY gid
-     ), component_members AS (
-       SELECT gid,component_gid FROM component_map
-     ), candidate_components AS (
-       SELECT DISTINCT map.component_gid
-         FROM candidates AS candidate
-         JOIN component_map AS map ON map.gid=candidate.gid
-     ), cycle_reach(start_gid,gid) AS (
-       SELECT from_gid,to_gid FROM valid_edges
-       UNION
-       SELECT reach.start_gid,edge.to_gid
-         FROM cycle_reach AS reach JOIN valid_edges AS edge
-           ON edge.from_gid=reach.gid
-     ), component_stats AS (
-       SELECT member.component_gid,
-              COUNT(*) AS component_size,
-              SUM(CASE WHEN NOT EXISTS (
-                    SELECT 1 FROM valid_edges AS edge
-                     WHERE edge.from_gid=member.gid) THEN 1 ELSE 0 END)
-                AS terminal_count,
-              MAX(CASE WHEN EXISTS (
-                    SELECT 1 FROM relation_facts AS fact
-                     JOIN component_members AS source
-                       ON source.gid=fact.source_gid
-                      AND source.component_gid=member.component_gid
-                    WHERE fact.pair_complete=0
-                       OR (fact.target_gid IS NOT NULL
-                           AND (fact.target_fetched=0 OR fact.token_matched=0)))
-                       THEN 1 ELSE 0 END) AS has_broken_relation,
-              MAX(CASE WHEN EXISTS (
-                    SELECT 1 FROM cycle_reach AS reach
-                     JOIN component_members AS cycle_member
-                       ON cycle_member.component_gid=member.component_gid
-                      AND cycle_member.gid=reach.start_gid
-                    WHERE reach.start_gid=reach.gid)
-                       THEN 1 ELSE 0 END) AS has_cycle,
-              MAX(CASE WHEN (SELECT COUNT(*) FROM valid_edges AS edge
-                              WHERE edge.relation='parent'
-                                AND edge.from_gid=member.gid)>1
-                       THEN 1 ELSE 0 END) AS has_parent_branch,
-              MAX(CASE WHEN (SELECT COUNT(*) FROM valid_edges AS edge
-                              WHERE edge.relation='current'
-                                AND edge.from_gid=member.gid)>1
-                       THEN 1 ELSE 0 END) AS has_current_branch
-         FROM component_members AS member
-        GROUP BY member.component_gid
-     ), component_current_inputs AS (
-       SELECT DISTINCT map.component_gid
-         FROM candidates AS candidate
-         JOIN component_map AS map ON map.gid=candidate.gid
-        WHERE EXISTS (SELECT 1 FROM json_each(candidate.origin_json)
-                       WHERE json_extract(value,'$.kind') IN
-                             ('seed','uploader_revision'))
-     ), terminal_rows AS (
-       SELECT rows.*, map.component_gid
-         FROM rows
-         JOIN component_map AS map ON map.gid=rows.gid
-        WHERE NOT EXISTS (SELECT 1 FROM valid_edges AS edge
-                           WHERE edge.from_gid=rows.gid)
-     ), reasons(reason, priority) AS (
-       SELECT 'reference_incomplete', 5 WHERE EXISTS (
-         SELECT 1 FROM variant_discovery_candidates
-          WHERE run_id=:run_id AND state='error')
-       UNION ALL SELECT 'token_mismatch', 10 WHERE EXISTS (
-         SELECT 1 FROM candidates GROUP BY gid HAVING COUNT(DISTINCT token)>1)
-       UNION ALL SELECT 'relation_conflict', 20 WHERE EXISTS (
-         SELECT 1 FROM candidates
-          WHERE (json_extract(gdata_json,'$.first_gid') IS NULL) IS NOT
-                    (json_extract(gdata_json,'$.first_token') IS NULL)
-             OR (json_extract(gdata_json,'$.parent_gid') IS NULL) IS NOT
-                    (json_extract(gdata_json,'$.parent_token') IS NULL)
-             OR (json_extract(gdata_json,'$.current_gid') IS NULL) IS NOT
-                    (json_extract(gdata_json,'$.current_token') IS NULL))
-       UNION ALL SELECT 'token_mismatch', 30 WHERE EXISTS (
-         SELECT 1 FROM candidates AS candidate
-          JOIN galleries AS target
-            ON target.gid IN (json_extract(candidate.gdata_json,'$.first_gid'),
-                              json_extract(candidate.gdata_json,'$.parent_gid'),
-                              json_extract(candidate.gdata_json,'$.current_gid'))
-          WHERE (target.gid=json_extract(candidate.gdata_json,'$.first_gid')
-                 AND target.token IS NOT json_extract(candidate.gdata_json,'$.first_token'))
-             OR (target.gid=json_extract(candidate.gdata_json,'$.parent_gid')
-                 AND target.token IS NOT json_extract(candidate.gdata_json,'$.parent_token'))
-             OR (target.gid=json_extract(candidate.gdata_json,'$.current_gid')
-                 AND target.token IS NOT json_extract(candidate.gdata_json,'$.current_token')))
-       UNION ALL SELECT 'token_mismatch', 31 WHERE EXISTS (
-         SELECT 1 FROM candidates AS candidate
-          JOIN galleries AS existing ON existing.gid = candidate.gid
-         WHERE existing.token IS NOT candidate.token
-            OR existing.token IS NOT json_extract(candidate.gdata_json,'$.token'))
-       UNION ALL SELECT 'reference_incomplete', 40 WHERE EXISTS (
-         SELECT 1 FROM candidates AS candidate
-          JOIN json_each(json_array(
-            json_object('gid',json_extract(candidate.gdata_json,'$.first_gid'),
-                        'token',json_extract(candidate.gdata_json,'$.first_token')),
-            json_object('gid',json_extract(candidate.gdata_json,'$.parent_gid'),
-                        'token',json_extract(candidate.gdata_json,'$.parent_token')),
-            json_object('gid',json_extract(candidate.gdata_json,'$.current_gid'),
-                        'token',json_extract(candidate.gdata_json,'$.current_token')))) AS relation
-         WHERE json_extract(relation.value,'$.gid') IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM candidates AS staged
-                            WHERE staged.gid=json_extract(relation.value,'$.gid'))
-           AND NOT EXISTS (SELECT 1 FROM galleries AS fetched
-                            WHERE fetched.gid=json_extract(relation.value,'$.gid')))
-       UNION ALL SELECT 'cycle', 41 WHERE EXISTS (
-         SELECT 1 FROM component_stats AS stats
-          WHERE stats.has_cycle=1
-            AND stats.component_gid IN (SELECT component_gid FROM candidate_components))
-       UNION ALL SELECT 'branch', 42 WHERE EXISTS (
-         SELECT 1 FROM component_stats AS stats
-          WHERE (stats.has_parent_branch=1 OR stats.has_current_branch=1)
-            AND stats.component_gid IN (SELECT component_gid FROM candidate_components))
-       UNION ALL SELECT 'multiple_terminals', 43 WHERE EXISTS (
-         SELECT 1 FROM component_stats AS stats
-          WHERE stats.terminal_count<>1
-            AND stats.component_gid IN (SELECT component_gid FROM candidate_components))
-       UNION ALL SELECT 'relation_conflict', 44 WHERE EXISTS (
-         SELECT 1
-           FROM relation_facts AS first_fact
-           JOIN component_map AS source ON source.gid=first_fact.source_gid
-           JOIN component_map AS target ON target.gid=first_fact.target_gid
-           JOIN component_stats AS stats ON stats.component_gid=source.component_gid
-          WHERE first_fact.relation='first'
-            AND first_fact.pair_complete=1
-            AND stats.component_size > 1
-            AND source.component_gid IN (SELECT component_gid FROM candidate_components)
-            AND source.component_gid<>target.component_gid)
-       UNION ALL SELECT 'scoring_input_incomplete', 50 WHERE EXISTS (
-         SELECT 1 FROM terminal_rows AS terminal
-          WHERE terminal.component_gid IN
-                  (SELECT component_gid FROM component_current_inputs)
-            AND (terminal.file_count IS NULL
-              OR terminal.favorite_count IS NULL
-              OR terminal.rating_count IS NULL))
-       UNION ALL SELECT 'scope_incomplete', 60 WHERE EXISTS (
-         SELECT 1 FROM terminal_rows AS terminal
-          WHERE terminal.component_gid IN
-                  (SELECT component_gid FROM component_current_inputs)
-            AND NOT (EXISTS (SELECT 1 FROM json_each(terminal.tags)
-                              WHERE value='language:chinese')
-                 AND EXISTS (SELECT 1 FROM json_each(terminal.tags)
-                              WHERE value='other:tankoubon')))
-     ), reason_counts(reason, blocked_count) AS (
-       SELECT 'reference_incomplete', COUNT(*)
-         FROM variant_discovery_candidates
-        WHERE run_id=:run_id AND state='error'
-       UNION ALL
-       SELECT 'token_mismatch', COUNT(*)
-         FROM (
-           SELECT map.component_gid
-             FROM relation_facts AS fact
-             JOIN component_map AS map ON map.gid=fact.source_gid
-            WHERE map.component_gid IN (SELECT component_gid FROM candidate_components)
-              AND fact.token_matched=0
-           UNION
-           SELECT map.component_gid
-             FROM candidates AS candidate
-             JOIN component_map AS map ON map.gid=candidate.gid
-             JOIN galleries AS existing ON existing.gid=candidate.gid
-            WHERE map.component_gid IN (SELECT component_gid FROM candidate_components)
-              AND (existing.token IS NOT candidate.token
-                OR existing.token IS NOT json_extract(candidate.gdata_json,'$.token'))
-         ) AS token_conflicts
-       UNION ALL
-       SELECT 'reference_incomplete', COUNT(DISTINCT map.component_gid)
-         FROM relation_facts AS fact
-         JOIN component_map AS map ON map.gid=fact.source_gid
-        WHERE map.component_gid IN (SELECT component_gid FROM candidate_components)
-          AND fact.target_gid IS NOT NULL AND fact.target_fetched=0
-       UNION ALL
-       SELECT 'relation_conflict', COUNT(*)
-         FROM component_stats AS stats
-        WHERE stats.component_gid IN (SELECT component_gid FROM candidate_components)
-          AND stats.has_broken_relation=1
-       UNION ALL
-       SELECT 'cycle', COUNT(*)
-         FROM component_stats AS stats
-        WHERE stats.component_gid IN (SELECT component_gid FROM candidate_components)
-          AND stats.has_cycle=1
-       UNION ALL
-       SELECT 'branch', COUNT(*)
-         FROM component_stats AS stats
-        WHERE stats.component_gid IN (SELECT component_gid FROM candidate_components)
-          AND (stats.has_parent_branch=1 OR stats.has_current_branch=1)
-       UNION ALL
-       SELECT 'multiple_terminals', COUNT(*)
-         FROM component_stats AS stats
-        WHERE stats.component_gid IN (SELECT component_gid FROM candidate_components)
-          AND stats.terminal_count<>1
-       UNION ALL
-       SELECT 'scoring_input_incomplete', COUNT(DISTINCT terminal.component_gid)
-         FROM terminal_rows AS terminal
-        WHERE terminal.component_gid IN
-                (SELECT component_gid FROM component_current_inputs)
-          AND (terminal.file_count IS NULL
-            OR terminal.favorite_count IS NULL
-            OR terminal.rating_count IS NULL)
-       UNION ALL
-       SELECT 'scope_incomplete', COUNT(DISTINCT terminal.component_gid)
-         FROM terminal_rows AS terminal
-        WHERE terminal.component_gid IN
-                (SELECT component_gid FROM component_current_inputs)
-          AND NOT (EXISTS (SELECT 1 FROM json_each(terminal.tags)
-                            WHERE value='language:chinese')
-               AND EXISTS (SELECT 1 FROM json_each(terminal.tags)
-                            WHERE value='other:tankoubon'))
-     ), selected AS (
-       SELECT reason FROM reasons ORDER BY priority LIMIT 1
-     )
-       SELECT CASE WHEN :mode='count' THEN CAST(MAX(1, COALESCE((
-                SELECT blocked_count FROM reason_counts
-                 WHERE reason=selected.reason), 1)) AS TEXT)
-                 ELSE selected.reason END
-       FROM selected;"
-}
-
-variants_discovery_reset_blocked_run() {
-  local run_id="$1" job_id="$2" reason="$3" owner="$4"
-  local blocked_count retry_json
-  blocked_count="$(variants_discovery_publish_block_reason "${run_id}" count)" || return
-  [[ "${blocked_count}" =~ ^[1-9][0-9]*$ ]] || blocked_count=1
-  retry_json="$(variants_worker_retry_discovery_job "${job_id}" "${owner}" \
-    "${reason}" 1 "${reason}" "${blocked_count}")" || return
-  printf '%s\n' "${retry_json}"
-}
-
 # Return the bidirectional identity/revision closure seeded by staged candidates.
 # Publish calls this inside BEGIN IMMEDIATE so group and relation membership are
 # fresh for the same atomic transaction that consumes the projection.
@@ -890,14 +594,16 @@ SQL
 }
 
 # Publish a completed discovery snapshot and finish its leased job atomically.
+# On status 76, return reason|count to the worker instead of the success JSON.
 variants_discovery_publish() {
   local run_id="$1" job_id="$2" group_id="$3" owner="$4"
-  local step preflight_reason scope_sql revision_sql reconcile_sql
+  local step block scope_sql revision_sql reconcile_sql
   local -A sql=()
 
   # Load every step before writing evidence or starting the publication.
-  for step in prepare check_projection publish_candidates merge_groups \
-    project_decisions retarget_work publish_reviews finalize; do
+  for step in preflight_relations preflight_block prepare check_projection \
+    publish_candidates merge_groups project_decisions retarget_work \
+    publish_reviews finalize; do
     if ! sql["${step}"]="$(<"${VARIANTS_DISCOVERY_SQL_DIR}/${step}.sql")" ||
       [[ -z "${sql[${step}]}" ]]; then
       log_err "Cannot load discovery publication step ${step}."
@@ -909,15 +615,22 @@ variants_discovery_publish() {
   reconcile_sql="$(variants_identity_reconcile_sql publish)" || return
 
   variants_discovery_build_evidence "${run_id}" "${group_id}" "${owner}" || return $?
-  preflight_reason="$(variants_discovery_publish_block_reason "${run_id}")" || return 1
-  if [[ -n "${preflight_reason}" ]]; then
+  local -a preflight=(
+    ".parameter set :run_id ${run_id}" 'BEGIN;'
+    "${sql[preflight_relations]}"
+    "${sql[preflight_block]}
+     COMMIT;"
+  )
+  block="$(db_query "${preflight[@]}")" || return 1
+  if [[ -n "${block}" ]]; then
+    printf '%s\n' "${block}"
     return "${VARIANTS_DISCOVERY_BLOCKED_STATUS}"
   fi
 
   scope_sql="$(variants_discovery_publish_scope_sql)" || return
   revision_sql="$(variants_publish_revisions_sql)" || return
 
-  db_write \
+  if ! db_write \
     ".parameter set :run_id ${run_id}" \
     ".parameter set :job_id ${job_id}" \
     ".parameter set :group_id ${group_id}" \
@@ -937,7 +650,13 @@ variants_discovery_publish() {
     "${sql[publish_reviews]}" \
     "${reconcile_sql}" \
     "${sql[finalize]}" \
-    "COMMIT;" || return "${VARIANTS_DISCOVERY_BLOCKED_STATUS}"
+    "COMMIT;"; then
+    # The data can change after the preflight. Read a fresh snapshot only
+    # after a rollback. A failed guard can have no component diagnostic.
+    block="$(db_query "${preflight[@]}")" || return 1
+    printf '%s\n' "${block:-relation_conflict|1}"
+    return "${VARIANTS_DISCOVERY_BLOCKED_STATUS}"
+  fi
 }
 
 # Advance exactly one durable phase for one leased discovery job.
@@ -969,16 +688,18 @@ variants_worker_handle_discover() {
   gdata) output="$(variants_discovery_gdata_phase "${run_id}" "${owner}" "${cursor}")" || status=$? ;;
   popularity) output="$(variants_discovery_popularity_phase "${run_id}" "${owner}" "${cursor}")" || status=$? ;;
   publish)
-    variants_discovery_publish "${run_id}" "${job_id}" "${group_id}" "${owner}" || status=$?
+    output="$(variants_discovery_publish "${run_id}" "${job_id}" "${group_id}" "${owner}")" || status=$?
     if [[ "${status}" -eq 0 ]]; then
+      printf '%s\n' "${output}"
       return 0
     fi
     if [[ "${status}" -eq "${VARIANTS_DISCOVERY_BLOCKED_STATUS}" ]]; then
-      local blocked_reason retry_json
-      blocked_reason="$(variants_discovery_publish_block_reason "${run_id}")"
+      local blocked_reason blocked_count retry_json
+      IFS='|' read -r blocked_reason blocked_count <<<"${output}"
       [[ "${blocked_reason}" =~ ^(reference_incomplete|scope_incomplete|scoring_input_incomplete|token_mismatch|relation_conflict|cycle|branch|multiple_terminals)$ ]] || blocked_reason='relation_conflict'
-      retry_json="$(variants_discovery_reset_blocked_run "${run_id}" "${job_id}" \
-        "${blocked_reason}" "${owner}")" || return
+      [[ "${blocked_count}" =~ ^[1-9][0-9]*$ ]] || blocked_count=1
+      retry_json="$(variants_worker_retry_discovery_job "${job_id}" "${owner}" \
+        "${blocked_reason}" 1 "${blocked_reason}" "${blocked_count}")" || return
       if [[ "$(jq -r '.status' <<<"${retry_json}")" == retry_limit_exhausted ]]; then
         jq -nc --argjson source_gid "$(jq '.source_gid' <<<"${job_json}")" \
           --argjson retry_count "$(jq '.retry_count' <<<"${retry_json}")" \

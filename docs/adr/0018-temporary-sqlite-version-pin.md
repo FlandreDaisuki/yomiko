@@ -26,6 +26,16 @@ limit. Migration 027 succeeds with this version. Its CLI returns an error
 after a successful `.parameter set` command. With `-bail`, this error stops
 database initialization.
 
+On schema 033, SQLite 3.54.1 could read all 14 views. It still reported
+the nesting error in the discovery publication check and `gallery-status`.
+The final SQL statements added more references to the same CTEs.
+The `AS MATERIALIZED` clause did not prevent this error.
+
+Both operations now use temporary tables in one read transaction.
+Discovery stores the relation checks for the staged snapshot.
+`gallery-status` stores the requested revision results before it selects
+identity and archive data. These changes cannot correct migration 027.
+
 ## Decision
 
 Use SQLite 3.53.7 as a temporary workaround. Build the CLI from the
@@ -37,7 +47,7 @@ SQLite limits, and `-bail` unchanged.
 When SQLite publishes a stable release with the
 [CLI fix](https://github.com/sqlite/sqlite/commit/dba2ea50ac26e893b482628b6bbcc7ccf4ef339a),
 test the [latest stable SQLite release](https://www.sqlite.org/chronology.html)
-against both failures. If the checks pass, update all three images together.
+with all the checks below. If the checks pass, update all three images together.
 If Alpine supplies that version, use its package and remove the SQLite build
 stage. Otherwise, update the source tag and SHA-256 digest together.
 
@@ -52,8 +62,24 @@ again, maintainers must check for SQLite security updates and apply them.
 Build the image without cached layers. Initialize a new database. Test
 upgrades through migrations 027 and 028. Check that invalid data causes a
 rollback. Check that the CLI binds text parameters with `-bail` and executes
-the next statement. Run the complete playground test suite and check the
-latency limits in ADR-0009.
+the next statement.
 
-With Alpine 3.25.1 and SQLite 3.53.7, all 219 tests passed on `linux/amd64`.
+Also test an existing database with schema 033 or later. Run the complete
+application queries with the proposed SQLite CLI.
+
+1. Run the `variant revision publication faults` test. Check all eight
+   reasons, the stored counts, rollback and retry. Also publish a valid run.
+2. Run the `userscript local-state` and `variant runtime revision-chain`
+   tests. Compare `gallery-status` with `GET /api/galleries.sh`. Include
+   duplicate and unknown GIDs and an archive from an earlier revision.
+
+Run the complete playground test suite and check the latency limits in ADR-0009.
+
+With Alpine 3.25.1 and SQLite 3.53.7, all 219 tests passed on `linux/amd64`
+when we set the pin. After the query changes, all 221 tests passed.
 All 16 HTTP checks met the warm p95 limit of 500 ms with 20 samples each.
+
+SQLite 3.54.1 passed the publication tests on a database that SQLite
+3.53.7 initialized with schema 033. The CLI and CGI returned the same
+gallery data for 50 GIDs. These checks did not run migration 027 with
+SQLite 3.54.1.
