@@ -57,8 +57,8 @@ export DB_PATH="${HOME}/data/db.sqlite3"
 export MIGRATIONS_DIR="${ROOT}/migrations"
 export YOMIKO_CLI_IN_API_MODE=1
 db_init >/dev/null
-VARIANT_RUNTIME_SCHEMA_29_SEED="${TEMP_ROOT}/schema-29-seed.sqlite3"
-sqlite3 "${DB_PATH}" ".backup '${VARIANT_RUNTIME_SCHEMA_29_SEED}'"
+VARIANT_RUNTIME_SEED="${TEMP_ROOT}/runtime-seed.sqlite3"
+sqlite3 "${DB_PATH}" ".backup '${VARIANT_RUNTIME_SEED}'"
 assert_eq() { [[ "$1" == "$2" ]] || { printf 'expected %s, got %s\n' "$1" "$2" >&2; return 1; }; }
 variant_invariant_count() {
   metrics_emit_payload | awk -v invariant="$1" 'index($1, invariant) { print $2 }'
@@ -971,7 +971,7 @@ run_same_component_different_book_check() {
   local saved_db_path="${DB_PATH}" boundary_db="${TEMP_ROOT}/same-component-different-book.sqlite3"
   local historical_review
   DB_PATH="${boundary_db}"
-  sqlite3 "${VARIANT_RUNTIME_SCHEMA_29_SEED}" ".backup '${DB_PATH}'"
+  sqlite3 "${VARIANT_RUNTIME_SEED}" ".backup '${DB_PATH}'"
   db_write "INSERT INTO galleries(
       gid,token,title,file_count,expunged,tags,rating,uploader,posted,filesize,thumb,
       favorite_count,rating_count)

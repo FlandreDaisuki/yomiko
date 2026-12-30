@@ -883,6 +883,16 @@ prepare_gallery_variant_migration_test() {
 	mkdir -p "${MIGRATIONS_DIR}"
 }
 
+copy_migrations_through() {
+	local last="$1" destination="${2:-${MIGRATIONS_DIR}}" migration name
+	local -a files=()
+	for migration in "${TEST_ROOT}"/migrations/*.sql; do
+		name="${migration##*/}"
+		((10#${name%%_*} <= last)) && files+=("${migration}")
+	done
+	cp "${files[@]}" "${destination}/"
+}
+
 assert_gallery_variant_schema() {
 	local expected_discovery_tables="${1:-1}" expected_canonical_decisions="${2:-1}" expected_category="${3:-1}" metadata_columns variant_tables
 	metadata_columns="$(db_query \
@@ -943,7 +953,7 @@ test_gallery_variant_fresh_schema_seeds_policy_and_enforces_invariants() {
 	cp "${TEST_ROOT}"/migrations/*.sql "${MIGRATIONS_DIR}/"
 	db_init >/dev/null || return 1
 
-	assert_eq '32' "$(db_query 'SELECT MAX(version) FROM _schema_version;')" || return 1
+	assert_eq '33' "$(db_query 'SELECT MAX(version) FROM _schema_version;')" || return 1
 	assert_gallery_revision_traversal_indexes || return 1
 	assert_eq '1' "$(db_query "SELECT COUNT(*) FROM pragma_index_list('variant_reviews') WHERE name='idx_variant_reviews_pending_candidate_endpoint' AND partial=1;")" || return 1
 	assert_eq '3' "$(db_query 'SELECT COUNT(*) FROM runtime_component_state;')" || return 1
@@ -1007,11 +1017,9 @@ test_gallery_variant_fresh_schema_seeds_policy_and_enforces_invariants() {
 test_revision_traversal_indexes_migrate_from_schema_029() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local migration output
+	local output
 	prepare_gallery_variant_migration_test revision-traversal-indexes
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		[[ "${migration##*/}" == 030_* || "${migration##*/}" == 031_* || "${migration##*/}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 29 || return 1
 	db_init >/dev/null || return 1
 	assert_eq '29' "$(db_query 'SELECT MAX(version) FROM _schema_version;')" || return 1
 
@@ -1029,11 +1037,9 @@ test_revision_traversal_indexes_migrate_from_schema_029() {
 test_discovery_retry_counter_migrates_from_schema_030() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local migration output
+	local output
 	prepare_gallery_variant_migration_test discovery-retry-counter
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		[[ "${migration##*/}" == 031_* || "${migration##*/}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 30 || return 1
 	db_init >/dev/null || return 1
 	assert_eq '30' "$(db_query 'SELECT MAX(version) FROM _schema_version;')" || return 1
 	assert_eq '0' "$(db_query "SELECT COUNT(*) FROM pragma_table_info('variant_discovery_runs') WHERE name='retry_count';")" || return 1
@@ -1057,11 +1063,9 @@ test_discovery_retry_counter_migrates_from_schema_030() {
 test_pending_candidate_endpoint_index_migrates_from_schema_031() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local migration output
+	local output
 	prepare_gallery_variant_migration_test pending-candidate-endpoint-index
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		[[ "${migration##*/}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 31 || return 1
 	db_init >/dev/null || return 1
 	assert_eq '31' "$(db_query 'SELECT MAX(version) FROM _schema_version;')" || return 1
 	assert_eq '0' "$(db_query "SELECT COUNT(*) FROM pragma_index_list('variant_reviews') WHERE name='idx_variant_reviews_pending_candidate_endpoint';")" || return 1
@@ -1077,14 +1081,77 @@ test_pending_candidate_endpoint_index_migrates_from_schema_031() {
 	assert_eq '1' "$(db_query "SELECT COUNT(*) FROM pragma_index_list('variant_reviews') WHERE name='idx_variant_reviews_pending_candidate_endpoint';")"
 }
 
+test_revision_component_projections_migrate_from_schema_032() {
+	command -v sqlite3 >/dev/null || return 0
+
+	local before projection status_rows review_id
+	prepare_gallery_variant_migration_test revision-components
+	copy_migrations_through 32 || return 1
+	db_init >/dev/null || return 1
+	assert_eq '32' "$(db_query 'SELECT MAX(version) FROM _schema_version;')" || return 1
+
+	# Both links from 11 to 12 are evidence. Only 12 is a scoreable terminal.
+	# A first reference alone cannot connect 21 to the other components.
+	db_write "WITH ids(gid) AS (VALUES (11),(12),(21),(31),(32),(33),(41),(42),(51),(52),(61))
+		INSERT INTO galleries(gid,token,title,tags,file_count,favorite_count,rating_count)
+		SELECT gid,'t'||gid,'Gallery '||gid,json_array('language:chinese','other:tankoubon'),10,1,1
+		  FROM ids;
+		UPDATE galleries SET current_gid=12,current_token='t12',file_path='old.7z' WHERE gid=11;
+		UPDATE galleries SET parent_gid=11,parent_token='t11' WHERE gid=12;
+		UPDATE galleries SET first_gid=11,first_token='t11' WHERE gid IN (21,51);
+		UPDATE galleries SET current_gid=33,current_token='t33' WHERE gid=31;
+		UPDATE galleries SET parent_gid=31,parent_token='t31' WHERE gid=32;
+		UPDATE galleries SET current_gid=42,current_token='t42' WHERE gid=41;
+		UPDATE galleries SET current_gid=41,current_token='t41' WHERE gid=42;
+		UPDATE galleries SET parent_gid=51,parent_token='t51' WHERE gid=52;
+		UPDATE galleries SET current_gid=99,current_token='t99' WHERE gid=61;
+		INSERT INTO variant_groups(id,source_gid,desired_rating,is_active,identity_active)
+		VALUES (1,12,11,1,1),(2,21,11,1,1),(9,12,11,0,0);
+		INSERT INTO gallery_variants(group_id,gid,membership_state,decision_source,evidence_json)
+		VALUES (1,12,'confirmed','automatic','{}'),(2,21,'confirmed','automatic','{}');
+		INSERT INTO variant_reviews(review_type,group_id,candidate_gid,policy_revision_id,
+		                            matching_revision,evidence_json,choices_json)
+		SELECT 'candidate_identity',9,21,id,${VARIANTS_MATCHING_REVISION},'{}','[12,21]'
+		  FROM variant_policy_revisions WHERE is_active=1;" || return 1
+
+	before="$(db_query 'SELECT * FROM revision_members ORDER BY gid;')" || return 1
+	cp "${TEST_ROOT}/migrations/033_revision_component_projections.sql" "${MIGRATIONS_DIR}/" || return 1
+	db_init >/dev/null || return 1
+	assert_eq '33' "$(db_query 'SELECT MAX(version) FROM _schema_version;')" || return 1
+	assert_eq "${before}" "$(db_query 'SELECT * FROM revision_members ORDER BY gid;')" || return 1
+	assert_eq 'multiple_terminals|cycle|relation_conflict|reference_incomplete' \
+		"$(db_query "SELECT group_concat(blocked_reason,'|' ORDER BY gid) FROM revision_members
+			 WHERE gid IN (31,41,51,61);")" || return 1
+	assert_eq '11|0' "$(db_query 'SELECT archive_gid,is_effective FROM archive_source_galleries WHERE gid=12;')" || return 1
+	assert_eq '1,2,9' "$(db_query "SELECT group_concat(group_id,',' ORDER BY group_id)
+		FROM variant_identity_group_review_state WHERE review_state='candidate_pending';")" || return 1
+	review_id="$(db_query 'SELECT review_id FROM variant_identity_actionable_review;')" || return 1
+	assert_eq '11,12,21' "$(db_query ".parameter set :review_id ${review_id}" \
+		"$(variants_revision_projection_sql resolve)
+		 SELECT group_concat(revision_gid,',' ORDER BY revision_gid) FROM revision_projection;")" || return 1
+
+	# A request for the last revision includes the smaller predecessor.
+	# The reference from 21 must not add 21 to this request.
+	projection="$(db_query ".parameter set :group_id 1" \
+		"$(variants_revision_projection_sql evaluation)
+		 SELECT revision_gid,component_gids,edge_provenance
+		   FROM revision_projection WHERE revision_gid=12;")" || return 1
+	assert_eq '12|[11,12]|[{"from_gid":11,"to_gid":12,"relation":"current"},{"from_gid":11,"to_gid":12,"relation":"parent"}]' \
+		"${projection}" || return 1
+	status_rows="$(db_query ".parameter set :requested_gids $(db_parameter_text '[12,32,42,52,61]')" \
+		"$(variants_revision_projection_sql status)
+		 SELECT revision_gid,component_gid,component_size,terminal_gid,ready,is_terminal,
+		        blocked_reason,component_gids FROM revision_projection ORDER BY revision_gid;")" || return 1
+	assert_eq "$(db_query 'SELECT gid,component_gid,component_size,terminal_gid,ready,is_terminal,
+		blocked_reason,component_gids FROM revision_members WHERE gid<>21 ORDER BY gid;')" "${status_rows}"
+}
+
 test_discovery_revision_archive_vocabulary_migration_replaces_schema_27_views() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local migration output
+	local output
 	prepare_gallery_variant_migration_test discovery-revision-archive-vocabulary
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		[[ "${migration##*/}" == 028_* || "${migration##*/}" == 029_* || "${migration##*/}" == 030_* || "${migration##*/}" == 031_* || "${migration##*/}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 27 || return 1
 	db_init >/dev/null || return 1
 	assert_eq '27' "$(db_query 'SELECT MAX(version) FROM _schema_version;')" || return 1
 	assert_eq 'available_galleries|eligible_galleries|uploader_revision_members|uploader_revision_representatives' \
@@ -1123,11 +1190,9 @@ test_discovery_revision_archive_vocabulary_migration_replaces_schema_27_views() 
 test_discovery_revision_archive_policy_migration_retargets_and_recovers_hashes() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local migration old_id inactive_id new_id old_policy old_hashes output before_hashes
+	local old_id inactive_id new_id old_policy old_hashes output before_hashes
 	prepare_gallery_variant_migration_test policy-028-queued
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		[[ "${migration##*/}" == 028_* || "${migration##*/}" == 029_* || "${migration##*/}" == 030_* || "${migration##*/}" == 031_* || "${migration##*/}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 27 || return 1
 	db_init >/dev/null || return 1
 	old_id="$(db_query 'SELECT id FROM variant_policy_revisions WHERE is_active=1;')" || return 1
 	inactive_id="$(db_query "SELECT id FROM variant_policy_revisions WHERE is_active=0 AND id<>${old_id} ORDER BY id LIMIT 1;")" || return 1
@@ -1185,9 +1250,7 @@ test_discovery_revision_archive_policy_migration_retargets_and_recovers_hashes()
 	assert_eq 'ok' "$(db_query 'PRAGMA foreign_key_check; SELECT CASE WHEN (SELECT integrity_check FROM pragma_integrity_check) = '\''ok'\'' THEN '\''ok'\'' ELSE '\''failed'\'' END;')" || return 1
 
 	prepare_gallery_variant_migration_test policy-028-leased
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		[[ "${migration##*/}" == 028_* || "${migration##*/}" == 029_* || "${migration##*/}" == 030_* || "${migration##*/}" == 031_* || "${migration##*/}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 27 || return 1
 	db_init >/dev/null || return 1
 	old_id="$(db_query 'SELECT id FROM variant_policy_revisions WHERE is_active=1;')" || return 1
 	db_write "INSERT INTO variant_jobs(
@@ -1205,11 +1268,9 @@ test_discovery_revision_archive_policy_migration_retargets_and_recovers_hashes()
 test_revision_evidence_vocabulary_migration_rewrites_persisted_json() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local migration output status=0 old_count
+	local output status=0 old_count
 	prepare_gallery_variant_migration_test revision-evidence-vocabulary
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		[[ "${migration##*/}" == 028_* || "${migration##*/}" == 029_* || "${migration##*/}" == 030_* || "${migration##*/}" == 031_* || "${migration##*/}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 27 || return 1
 	db_init >/dev/null || return 1
 	cp "${TEST_ROOT}/migrations/028_discovery_revision_archive_vocabulary.sql" "${MIGRATIONS_DIR}/"
 	db_init >/dev/null || return 1
@@ -1286,9 +1347,7 @@ test_revision_evidence_vocabulary_migration_rewrites_persisted_json() {
 	assert_eq 'ok' "$(db_query 'PRAGMA foreign_key_check; SELECT CASE WHEN (SELECT integrity_check FROM pragma_integrity_check) = '\''ok'\'' THEN '\''ok'\'' ELSE '\''failed'\'' END;')" || return 1
 
 	prepare_gallery_variant_migration_test revision-evidence-conflict
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		[[ "${migration##*/}" == 028_* || "${migration##*/}" == 029_* || "${migration##*/}" == 030_* || "${migration##*/}" == 031_* || "${migration##*/}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 27 || return 1
 	db_init >/dev/null || return 1
 	cp "${TEST_ROOT}/migrations/028_discovery_revision_archive_vocabulary.sql" "${MIGRATIONS_DIR}/"
 	db_init >/dev/null || return 1
@@ -1377,11 +1436,9 @@ test_variant_review_product_lifecycle_projects_terminal_outcomes() {
 test_variant_job_outcome_counters_are_transactional_and_non_backfilled() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local migration output group_id before
+	local output group_id before
 	prepare_gallery_variant_migration_test job-outcome-counters
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		[[ "${migration##*/}" == 024_* || "${migration##*/}" == 025_* || "${migration##*/}" == 026_* || "${migration##*/}" == 027_* || "${migration##*/}" == 028_* || "${migration##*/}" == 029_* || "${migration##*/}" == 030_* || "${migration##*/}" == 031_* || "${migration##*/}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 23 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid,token,title,tags) VALUES(1,'token-1','One','[]'),(2,'token-2','Two','[]');
 		INSERT INTO variant_groups(id,source_gid,desired_rating) VALUES(1,1,8),(2,2,8);
@@ -1434,17 +1491,7 @@ test_metrics_identity_repair_migration_backfills_terminals_and_group_projection(
 
 	local output
 	prepare_gallery_variant_migration_test metrics-identity-repair
-	cp "${TEST_ROOT}"/migrations/*.sql "${MIGRATIONS_DIR}/"
-	rm -f "${MIGRATIONS_DIR}/027_uploader_revision_chain_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/028_discovery_revision_archive_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/029_revision_evidence_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/023_metrics_identity_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/024_variant_job_outcome_counters.sql"
-	rm -f "${MIGRATIONS_DIR}/025_variant_review_product_lifecycle.sql"
-	rm -f "${MIGRATIONS_DIR}/026_identity_authority.sql"
-	rm -f "${MIGRATIONS_DIR}/031_variant_discovery_retry_limit.sql"
-	rm -f "${MIGRATIONS_DIR}/032_pending_candidate_endpoint_index.sql"
-	rm -f "${MIGRATIONS_DIR}/030_revision_traversal_indexes.sql"
+	copy_migrations_through 22 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid,token,title,tags) VALUES
 		(901,'token-901','Active source','[]'),
@@ -1486,12 +1533,9 @@ test_metrics_identity_repair_migration_backfills_terminals_and_group_projection(
 test_priority_1_domain_naming_migration_preserves_rating_and_rewrites_snapshots() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local migration migration_name output status=0
+	local output status=0
 	prepare_gallery_variant_migration_test priority-1-domain-naming
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		migration_name="${migration##*/}"
-		[[ "${migration_name}" == 021_* || "${migration_name}" == 022_* || "${migration_name}" == 023_* || "${migration_name}" == 024_* || "${migration_name}" == 025_* || "${migration_name}" == 026_* || "${migration_name}" == 027_* || "${migration_name}" == 028_* || "${migration_name}" == 029_* || "${migration_name}" == 030_* || "${migration_name}" == 031_* || "${migration_name}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 20 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(
 		gid, token, title, tags, rating, self_rating,
@@ -1563,12 +1607,9 @@ test_priority_1_domain_naming_migration_preserves_rating_and_rewrites_snapshots(
 test_priority_1_domain_naming_migration_rejects_conflicting_json_atomically() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local migration migration_name output status=0
+	local output status=0
 	prepare_gallery_variant_migration_test priority-1-domain-naming-conflict
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		migration_name="${migration##*/}"
-		[[ "${migration_name}" == 021_* || "${migration_name}" == 022_* || "${migration_name}" == 023_* || "${migration_name}" == 024_* || "${migration_name}" == 025_* || "${migration_name}" == 026_* || "${migration_name}" == 027_* || "${migration_name}" == 028_* || "${migration_name}" == 029_* || "${migration_name}" == 030_* || "${migration_name}" == 031_* || "${migration_name}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 20 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid, token, title, tags) VALUES(1, 'token-1', 'Conflict', '[]');
 		INSERT INTO variant_groups(id, source_gid, desired_rating) VALUES(1, 1, 8);
@@ -1588,12 +1629,9 @@ test_priority_1_domain_naming_migration_rejects_conflicting_json_atomically() {
 test_priority_1_startup_discovery_coalescing_is_idempotent() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local migration migration_name before after count_before count_after
+	local before after count_before count_after
 	prepare_gallery_variant_migration_test priority-1-startup-idempotence
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		migration_name="${migration##*/}"
-		[[ "${migration_name}" == 021_* || "${migration_name}" == 022_* || "${migration_name}" == 023_* || "${migration_name}" == 024_* || "${migration_name}" == 025_* || "${migration_name}" == 026_* || "${migration_name}" == 027_* || "${migration_name}" == 028_* || "${migration_name}" == 029_* || "${migration_name}" == 030_* || "${migration_name}" == 031_* || "${migration_name}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 20 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid,token,title,tags) VALUES
 		(1,'token-1','Group one','[]'),
@@ -1651,10 +1689,7 @@ test_priority_1_startup_does_not_schedule_already_finalized_non_due_groups() {
 
 	local before after schedule_json
 	prepare_gallery_variant_migration_test priority-1-finalized
-	cp "${TEST_ROOT}"/migrations/*.sql "${MIGRATIONS_DIR}/"
-	rm -f "${MIGRATIONS_DIR}/027_uploader_revision_chain_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/028_discovery_revision_archive_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/029_revision_evidence_vocabulary.sql"
+	copy_migrations_through 26 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid,token,title,tags,self_rating,feedbacked_at) VALUES
 		(501,'token-501','Non-due','[]',8,'2026-01-01T00:00:00Z'),
@@ -1691,12 +1726,9 @@ test_priority_1_startup_does_not_schedule_already_finalized_non_due_groups() {
 test_priority_1_policy_finalization_rolls_back_and_retries() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local migration migration_name output status=0 policy_before policy_after
+	local output status=0 policy_before policy_after
 	prepare_gallery_variant_migration_test priority-1-finalization-rollback
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		migration_name="${migration##*/}"
-		[[ "${migration_name}" == 021_* || "${migration_name}" == 022_* || "${migration_name}" == 023_* || "${migration_name}" == 024_* || "${migration_name}" == 025_* || "${migration_name}" == 026_* || "${migration_name}" == 027_* || "${migration_name}" == 028_* || "${migration_name}" == 029_* || "${migration_name}" == 030_* || "${migration_name}" == 031_* || "${migration_name}" == 032_* ]] || cp "${migration}" "${MIGRATIONS_DIR}/"
-	done
+	copy_migrations_through 20 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid,token,title,tags) VALUES(601,'token-601','Retry','[]');
 		INSERT INTO variant_groups(
@@ -1748,20 +1780,7 @@ test_manga_scope_compaction_purges_safe_targets_and_retains_required_history() {
 
 	local group_id evaluation_id winner_review_id
 	prepare_gallery_variant_migration_test manga-compaction || return 1
-	cp "${TEST_ROOT}"/migrations/*.sql "${MIGRATIONS_DIR}/"
-	rm -f "${MIGRATIONS_DIR}/027_uploader_revision_chain_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/028_discovery_revision_archive_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/029_revision_evidence_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/020_manga_scope_compaction.sql"
-	rm -f "${MIGRATIONS_DIR}/021_priority_1_domain_naming.sql"
-	rm -f "${MIGRATIONS_DIR}/022_runtime_component_state.sql"
-	rm -f "${MIGRATIONS_DIR}/023_metrics_identity_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/024_variant_job_outcome_counters.sql"
-	rm -f "${MIGRATIONS_DIR}/025_variant_review_product_lifecycle.sql"
-	rm -f "${MIGRATIONS_DIR}/026_identity_authority.sql"
-	rm -f "${MIGRATIONS_DIR}/031_variant_discovery_retry_limit.sql"
-	rm -f "${MIGRATIONS_DIR}/032_pending_candidate_endpoint_index.sql"
-	rm -f "${MIGRATIONS_DIR}/030_revision_traversal_indexes.sql"
+	copy_migrations_through 19 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid,token,title,tags,category) VALUES
 		(301,'token-301','Manga source','[]','Manga'),
@@ -1868,20 +1887,7 @@ test_manga_scope_compaction_blocks_local_archive_purge_and_rolls_back() {
 
 	local output status=0
 	prepare_gallery_variant_migration_test manga-compaction-blocked || return 1
-	cp "${TEST_ROOT}"/migrations/*.sql "${MIGRATIONS_DIR}/"
-	rm -f "${MIGRATIONS_DIR}/027_uploader_revision_chain_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/028_discovery_revision_archive_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/029_revision_evidence_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/020_manga_scope_compaction.sql"
-	rm -f "${MIGRATIONS_DIR}/021_priority_1_domain_naming.sql"
-	rm -f "${MIGRATIONS_DIR}/022_runtime_component_state.sql"
-	rm -f "${MIGRATIONS_DIR}/023_metrics_identity_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/024_variant_job_outcome_counters.sql"
-	rm -f "${MIGRATIONS_DIR}/025_variant_review_product_lifecycle.sql"
-	rm -f "${MIGRATIONS_DIR}/026_identity_authority.sql"
-	rm -f "${MIGRATIONS_DIR}/031_variant_discovery_retry_limit.sql"
-	rm -f "${MIGRATIONS_DIR}/032_pending_candidate_endpoint_index.sql"
-	rm -f "${MIGRATIONS_DIR}/030_revision_traversal_indexes.sql"
+	copy_migrations_through 19 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid,token,title,tags,category,file_path)
 		VALUES(401,'token-401','Archived other','[]','Doujinshi','already.7z');" || return 1
@@ -1900,21 +1906,7 @@ test_manual_score_adjustment_migration_normalizes_and_queues_refresh() {
 
 	local group_id evaluation_id
 	prepare_gallery_variant_migration_test remove-manual-adjustments || return 1
-	cp "${TEST_ROOT}"/migrations/*.sql "${MIGRATIONS_DIR}/"
-	rm -f "${MIGRATIONS_DIR}/027_uploader_revision_chain_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/028_discovery_revision_archive_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/029_revision_evidence_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/019_remove_manual_score_adjustments.sql"
-	rm -f "${MIGRATIONS_DIR}/020_manga_scope_compaction.sql"
-	rm -f "${MIGRATIONS_DIR}/021_priority_1_domain_naming.sql"
-	rm -f "${MIGRATIONS_DIR}/022_runtime_component_state.sql"
-	rm -f "${MIGRATIONS_DIR}/023_metrics_identity_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/024_variant_job_outcome_counters.sql"
-	rm -f "${MIGRATIONS_DIR}/025_variant_review_product_lifecycle.sql"
-	rm -f "${MIGRATIONS_DIR}/026_identity_authority.sql"
-	rm -f "${MIGRATIONS_DIR}/031_variant_discovery_retry_limit.sql"
-	rm -f "${MIGRATIONS_DIR}/032_pending_candidate_endpoint_index.sql"
-	rm -f "${MIGRATIONS_DIR}/030_revision_traversal_indexes.sql"
+	copy_migrations_through 18 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid,token,title,tags) VALUES
 		(201,'token-201','Automatic one','[]'),(202,'token-202','Automatic two','[]');
@@ -1964,23 +1956,7 @@ test_variant_job_diagnostics_migration_and_view() {
 
 	local before after active_actions action_errors job_snapshot
 	prepare_gallery_variant_migration_test job-diagnostics
-	cp "${TEST_ROOT}"/migrations/*.sql "${MIGRATIONS_DIR}/"
-	rm -f "${MIGRATIONS_DIR}/027_uploader_revision_chain_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/028_discovery_revision_archive_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/029_revision_evidence_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/017_variant_job_diagnostics.sql"
-	rm -f "${MIGRATIONS_DIR}/018_canonical_winner_decisions.sql"
-	rm -f "${MIGRATIONS_DIR}/019_remove_manual_score_adjustments.sql"
-	rm -f "${MIGRATIONS_DIR}/020_manga_scope_compaction.sql"
-	rm -f "${MIGRATIONS_DIR}/021_priority_1_domain_naming.sql"
-	rm -f "${MIGRATIONS_DIR}/022_runtime_component_state.sql"
-	rm -f "${MIGRATIONS_DIR}/023_metrics_identity_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/024_variant_job_outcome_counters.sql"
-	rm -f "${MIGRATIONS_DIR}/025_variant_review_product_lifecycle.sql"
-	rm -f "${MIGRATIONS_DIR}/026_identity_authority.sql"
-	rm -f "${MIGRATIONS_DIR}/031_variant_discovery_retry_limit.sql"
-	rm -f "${MIGRATIONS_DIR}/032_pending_candidate_endpoint_index.sql"
-	rm -f "${MIGRATIONS_DIR}/030_revision_traversal_indexes.sql"
+	copy_migrations_through 16 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid,token,title,tags) VALUES
 		(1,'token-1','One','[]'),(2,'token-2','Two','[]'),
@@ -2056,24 +2032,7 @@ test_variant_hath_retry_migration_backfills_watermarks_and_unblocks_cleanup() {
 
 	local watermark_before watermark_after
 	prepare_gallery_variant_migration_test hath-retry
-	cp "${TEST_ROOT}"/migrations/*.sql "${MIGRATIONS_DIR}/"
-	rm -f "${MIGRATIONS_DIR}/027_uploader_revision_chain_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/028_discovery_revision_archive_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/029_revision_evidence_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/017_variant_job_diagnostics.sql"
-	rm -f "${MIGRATIONS_DIR}/016_variant_hath_retry_recovery.sql"
-	rm -f "${MIGRATIONS_DIR}/018_canonical_winner_decisions.sql"
-	rm -f "${MIGRATIONS_DIR}/019_remove_manual_score_adjustments.sql"
-	rm -f "${MIGRATIONS_DIR}/020_manga_scope_compaction.sql"
-	rm -f "${MIGRATIONS_DIR}/021_priority_1_domain_naming.sql"
-	rm -f "${MIGRATIONS_DIR}/022_runtime_component_state.sql"
-	rm -f "${MIGRATIONS_DIR}/023_metrics_identity_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/024_variant_job_outcome_counters.sql"
-	rm -f "${MIGRATIONS_DIR}/025_variant_review_product_lifecycle.sql"
-	rm -f "${MIGRATIONS_DIR}/026_identity_authority.sql"
-	rm -f "${MIGRATIONS_DIR}/031_variant_discovery_retry_limit.sql"
-	rm -f "${MIGRATIONS_DIR}/032_pending_candidate_endpoint_index.sql"
-	rm -f "${MIGRATIONS_DIR}/030_revision_traversal_indexes.sql"
+	copy_migrations_through 15 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid,token,title,tags,file_path,hath_requested_at) VALUES
 		(101,'t101','Canonical','[]','missing.7z','2026-08-20T00:00:00Z'),
@@ -2119,26 +2078,7 @@ test_gallery_chain_visibility_migration_preserves_custom_scoring_and_queues_redi
 
 	local custom_policy custom_content custom_matching custom_scoring custom_operations active_before active_after active_policy_after expected_content expected_matching
 	prepare_gallery_variant_migration_test chain-visibility-custom
-	cp "${TEST_ROOT}"/migrations/*.sql "${MIGRATIONS_DIR}/"
-	rm -f "${MIGRATIONS_DIR}/027_uploader_revision_chain_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/028_discovery_revision_archive_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/029_revision_evidence_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/014_gallery_chain_visibility.sql"
-	rm -f "${MIGRATIONS_DIR}/015_scoring_policy_weights.sql"
-	rm -f "${MIGRATIONS_DIR}/016_variant_hath_retry_recovery.sql"
-	rm -f "${MIGRATIONS_DIR}/017_variant_job_diagnostics.sql"
-	rm -f "${MIGRATIONS_DIR}/018_canonical_winner_decisions.sql"
-	rm -f "${MIGRATIONS_DIR}/019_remove_manual_score_adjustments.sql"
-	rm -f "${MIGRATIONS_DIR}/020_manga_scope_compaction.sql"
-	rm -f "${MIGRATIONS_DIR}/021_priority_1_domain_naming.sql"
-	rm -f "${MIGRATIONS_DIR}/022_runtime_component_state.sql"
-	rm -f "${MIGRATIONS_DIR}/023_metrics_identity_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/024_variant_job_outcome_counters.sql"
-	rm -f "${MIGRATIONS_DIR}/025_variant_review_product_lifecycle.sql"
-	rm -f "${MIGRATIONS_DIR}/026_identity_authority.sql"
-	rm -f "${MIGRATIONS_DIR}/031_variant_discovery_retry_limit.sql"
-	rm -f "${MIGRATIONS_DIR}/032_pending_candidate_endpoint_index.sql"
-	rm -f "${MIGRATIONS_DIR}/030_revision_traversal_indexes.sql"
+	copy_migrations_through 13 || return 1
 	db_init >/dev/null || return 1
 	db_write "INSERT INTO galleries(gid,token,title,tags) VALUES(700,'token-700','Custom source','[]');
 		INSERT INTO variant_groups(source_gid,desired_rating,is_active) VALUES(700,11,1);
@@ -2183,26 +2123,7 @@ test_gallery_chain_visibility_migration_rolls_back_and_retries() {
 
 	local output status=0
 	prepare_gallery_variant_migration_test chain-visibility-rollback
-	cp "${TEST_ROOT}"/migrations/*.sql "${MIGRATIONS_DIR}/"
-	rm -f "${MIGRATIONS_DIR}/027_uploader_revision_chain_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/028_discovery_revision_archive_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/029_revision_evidence_vocabulary.sql"
-	rm -f "${MIGRATIONS_DIR}/014_gallery_chain_visibility.sql"
-	rm -f "${MIGRATIONS_DIR}/015_scoring_policy_weights.sql"
-	rm -f "${MIGRATIONS_DIR}/016_variant_hath_retry_recovery.sql"
-	rm -f "${MIGRATIONS_DIR}/017_variant_job_diagnostics.sql"
-	rm -f "${MIGRATIONS_DIR}/018_canonical_winner_decisions.sql"
-	rm -f "${MIGRATIONS_DIR}/019_remove_manual_score_adjustments.sql"
-	rm -f "${MIGRATIONS_DIR}/020_manga_scope_compaction.sql"
-	rm -f "${MIGRATIONS_DIR}/021_priority_1_domain_naming.sql"
-	rm -f "${MIGRATIONS_DIR}/022_runtime_component_state.sql"
-	rm -f "${MIGRATIONS_DIR}/023_metrics_identity_projection.sql"
-	rm -f "${MIGRATIONS_DIR}/024_variant_job_outcome_counters.sql"
-	rm -f "${MIGRATIONS_DIR}/025_variant_review_product_lifecycle.sql"
-	rm -f "${MIGRATIONS_DIR}/026_identity_authority.sql"
-	rm -f "${MIGRATIONS_DIR}/031_variant_discovery_retry_limit.sql"
-	rm -f "${MIGRATIONS_DIR}/032_pending_candidate_endpoint_index.sql"
-	rm -f "${MIGRATIONS_DIR}/030_revision_traversal_indexes.sql"
+	copy_migrations_through 13 || return 1
 	db_init >/dev/null || return 1
 	cp "${TEST_ROOT}/migrations/014_gallery_chain_visibility.sql" "${MIGRATIONS_DIR}/"
 	printf '%s\n' 'SELECT no_such_function();' >>"${MIGRATIONS_DIR}/014_gallery_chain_visibility.sql"
@@ -3118,39 +3039,19 @@ test_variant_review_projection_preserves_revision_readiness_and_owner_precedence
 	  JOIN variant_groups AS grouped ON grouped.source_gid=malformed.source_gid
 	  JOIN variant_policy_revisions AS policy ON policy.is_active=1;" || return 1
 
-	local status_parameter old_edge_projection new_edge_projection
-	status_parameter="$(db_parameter_text pending)" || return 1
-	old_edge_projection="$(db_query_json \
-		".parameter set :status ${status_parameter}" \
-		"$(variants_revision_projection_sql review)
-		 SELECT classified.gid AS revision_gid,
-		        (SELECT json_group_array(json_object(
-		                   'from_gid',ordered_edge.from_gid,
-		                   'to_gid',ordered_edge.to_gid,
-		                   'relation',ordered_edge.relation))
-		           FROM (
-		             SELECT edge.from_gid,edge.to_gid,edge.relation
-		               FROM evaluation_relation_edges AS edge
-		              WHERE edge.is_valid=1
-		                AND edge.relation IN ('parent','current')
-		                AND (edge.from_gid=classified.gid
-		                  OR edge.to_gid=classified.gid
-		                  OR edge.from_gid IN (
-		                       SELECT member.gid
-		                         FROM evaluation_classified_member AS member
-		                        WHERE member.component_gid=classified.component_gid))
-		              ORDER BY edge.from_gid,edge.to_gid,edge.relation
-		           ) AS ordered_edge) AS edge_provenance
-		   FROM evaluation_classified_member AS classified
-		  ORDER BY classified.gid;")" || return 1
-	new_edge_projection="$(db_query_json \
-		".parameter set :status ${status_parameter}" \
-		"$(variants_revision_projection_sql review)
-		 SELECT revision_gid,edge_provenance
-		   FROM revision_projection
+	# Compare every projected column, including the order of the evidence.
+	local expected_projection review_projection
+	expected_projection="$(db_query_json \
+		"SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
+		        is_terminal,blocked_reason,component_gids,edge_provenance
+		   FROM current_revision_projection
+		  WHERE revision_gid IN (301,302,303,304,401,402,411,412,413,421,431)
 		  ORDER BY revision_gid;")" || return 1
-	assert_eq "$(jq -cS . <<<"${old_edge_projection}")" \
-		"$(jq -cS . <<<"${new_edge_projection}")" || return 1
+	review_projection="$(db_query_json \
+		"$(variants_revision_projection_sql review)
+		 SELECT * FROM revision_projection ORDER BY revision_gid;")" || return 1
+	assert_eq "$(jq -cS . <<<"${expected_projection}")" \
+		"$(jq -cS . <<<"${review_projection}")" || return 1
 
 	before="$(db_query 'SELECT * FROM variant_reviews ORDER BY id;
 		SELECT * FROM variant_groups ORDER BY id;
@@ -5948,32 +5849,20 @@ test_variant_discovery_matching_and_remote_fixtures() {
 	bash "${TEST_ROOT}/tests/fixtures/variant-retention/smoke.sh" >/dev/null
 }
 
-prepare_variant_runtime_revision_chain_fixture_root() {
-	local fixture_root="$1" migration fixture_dir
+test_variant_runtime_revision_chain_consumers() {
+	bash "${TEST_ROOT}/tests/fixtures/variant-runtime-revision-chain/smoke.sh" >/dev/null
+}
+
+test_variant_revision_chain_schema_27_28_migrations() {
+	local fixture_root="${TEST_TMPDIR}/variant-runtime-revision-chain-root" fixture_dir
 	fixture_dir="${fixture_root}/tests/fixtures/variant-runtime-revision-chain"
 	mkdir -p "${fixture_dir}" "${fixture_root}/migrations" || return 1
-	cp "${TEST_ROOT}/tests/fixtures/variant-runtime-revision-chain/smoke.sh" \
-		"${fixture_dir}/smoke.sh" || return 1
 	cp "${TEST_ROOT}/tests/fixtures/variant-runtime-revision-chain/schema27-migration-smoke.sh" \
 		"${fixture_dir}/schema27-migration-smoke.sh" || return 1
 	ln -s "${TEST_ROOT}/lib" "${fixture_root}/lib" || return 1
 	ln -s "${TEST_ROOT}/bin" "${fixture_root}/bin" || return 1
-	for migration in "${TEST_ROOT}"/migrations/*.sql; do
-		[[ "${migration##*/}" == 030_* || "${migration##*/}" == 031_* || "${migration##*/}" == 032_* ]] || cp "${migration}" "${fixture_root}/migrations/" || return 1
-	done
-}
-
-test_variant_runtime_revision_chain_consumers() {
-	local fixture_root="${TEST_TMPDIR}/variant-runtime-revision-chain-root"
-	prepare_variant_runtime_revision_chain_fixture_root "${fixture_root}" || return 1
-	bash "${fixture_root}/tests/fixtures/variant-runtime-revision-chain/smoke.sh" >/dev/null || return 1
-}
-
-test_variant_revision_chain_schema_27_28_migrations() {
-	local fixture_root="${TEST_TMPDIR}/variant-runtime-revision-chain-root"
-	prepare_variant_runtime_revision_chain_fixture_root "${fixture_root}" || return 1
-	bash "${fixture_root}/tests/fixtures/variant-runtime-revision-chain/schema27-migration-smoke.sh" \
-		>/dev/null || return 1
+	copy_migrations_through 29 "${fixture_root}/migrations" || return 1
+	bash "${fixture_dir}/schema27-migration-smoke.sh" >/dev/null
 }
 
 test_variant_revision_publication_faults() {
@@ -8809,7 +8698,7 @@ test_metrics_gallery_totals_distinguish_rows_and_revision_terminals() {
 		".parameter set :requested_gids $(db_parameter_text '[101,102,103]')" \
 		"$(metrics_request_snapshot_sql)" \
 		"$(variants_revision_projection_sql status)
-		 SELECT (SELECT COUNT(*) FROM status_valid_edges
+		 SELECT (SELECT COUNT(*) FROM valid_edges
 		          WHERE from_gid='101' AND to_gid='102'),
 		        (SELECT COUNT(*) FROM scoreable_revision_terminals WHERE gid='103');")" || return 1
 	assert_eq '2|1' "${gid_matches}" || return 1
@@ -10202,6 +10091,7 @@ run_test 'fresh gallery variant schema seeds policy and enforces invariants' tes
 run_test 'revision traversal indexes migrate from schema-029 and remain idempotent' test_revision_traversal_indexes_migrate_from_schema_029
 run_test 'discovery retry counter migrates from schema-030 and remains idempotent' test_discovery_retry_counter_migrates_from_schema_030
 run_test 'pending candidate endpoint index migrates from schema-031' test_pending_candidate_endpoint_index_migrates_from_schema_031
+run_test 'revision components migrate from schema-032 with ordered evidence and group state' test_revision_component_projections_migrate_from_schema_032
 run_test 'discovery revision archive vocabulary migration replaces schema-27 views' test_discovery_revision_archive_vocabulary_migration_replaces_schema_27_views
 run_test 'discovery revision archive policy migration retargets and recovers hashes' test_discovery_revision_archive_policy_migration_retargets_and_recovers_hashes
 run_test 'revision evidence vocabulary migration rewrites persisted JSON' test_revision_evidence_vocabulary_migration_rewrites_persisted_json

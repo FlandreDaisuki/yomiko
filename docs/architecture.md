@@ -28,7 +28,7 @@ These are project design rules and should guide future changes:
   [ADR-0009](./adr/0009-external-interface-latency-budgets.md) maps these
   budgets to public route and CLI modes and records the accepted exceptions.
 - A bounded external read must seed projection work from its requested GIDs or
-  selected records. Do not use schema-28 `revision_members`,
+  selected records. Do not use the global views `revision_members`,
   `current_revision_projection`, or `archive_source_galleries` there: the
   recursive walk starts from every gallery, and an outer key filter does not
   bound that work. Indexed target-seeded recursion and request-local materialized
@@ -893,6 +893,19 @@ rolls back when a component is incomplete or malformed, and
 `yomiko_uploader_revision_publication_blocked{reason}` exports the fixed eight
 zero-filled validation reasons. The archive-source projection keeps an exact
 predecessor archive until a replacement terminal archive is committed.
+
+Migration 033 calculates the terminal GID, ordered member GIDs, and validation
+results once per uploader revision component. The `revision_members` view
+returns one row per gallery. The identity views use the component GID and
+the scoreable terminal flag for each endpoint. A pending candidate review
+affects its original owner and the active groups of both endpoints.
+
+For a limited request, `lib/variant_projection.sh` starts with the GIDs for
+that operation. It follows matching GID and token pairs in both directions.
+Only `parent` and `current` connect revisions. Each identity link starts a
+separate revision walk. All modes use the same checks for the selected
+components. Evaluation evidence keeps both relations when they connect
+the same two GIDs.
 
 For operational inspection, the compact queue query is:
 

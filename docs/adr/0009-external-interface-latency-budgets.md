@@ -112,8 +112,9 @@ This can cause repeated scans even when an index exists.
   Check the results and `EXPLAIN QUERY PLAN` on representative data.
   Compare the complete request times against the limits above.
 
-For example, `status_valid_edges` restores integer affinity for `from_gid`
-and `to_gid` after the reference checks. The metrics query restores it for
+The shared `valid_edges` query in `lib/variant_projection.sh` restores integer
+affinity for `from_gid` and `to_gid` after the reference checks.
+The metrics query restores it for
 `terminal_gid` when it builds `metrics_ready_revision_terminals`.
 See the SQLite rules for [expression affinity](https://sqlite.org/datatype3.html#affinity_of_expressions)
 and [integer conversion](https://sqlite.org/lang_expr.html#castexpr).

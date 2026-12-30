@@ -136,11 +136,10 @@ variants_evaluate_group() {
                               )) AS member_json
              FROM gallery_variants AS member
              JOIN galleries AS gallery ON gallery.gid = member.gid
-             JOIN evaluation_revision_projection AS revision_projection
+             JOIN revision_projection
                ON revision_projection.revision_gid = member.gid
               AND revision_projection.ready = 1
-             JOIN evaluation_scoreable_revision_terminals AS scoreable_terminal
-               ON scoreable_terminal.gid = member.gid
+              AND revision_projection.is_terminal = 1
             WHERE member.group_id=:group_id AND member.membership_state='confirmed'
             ORDER BY member.gid
          )
@@ -199,7 +198,7 @@ variants_evaluate_group() {
     "BEGIN IMMEDIATE;
      CREATE TEMP TABLE variant_evaluation_revision_projection AS
        $(variants_revision_projection_sql)
-       SELECT * FROM evaluation_revision_projection;
+       SELECT * FROM revision_projection;
      CREATE TEMP TABLE variant_evaluation_scoreable_revision_terminals AS
        SELECT revision_gid, terminal_gid AS gid, terminal_gid, component_gid, component_size,
               component_gids, edge_provenance, is_terminal
@@ -522,8 +521,7 @@ variants_evaluate_group() {
              JOIN variant_evaluation_revision_projection AS revision_projection
                ON revision_projection.revision_gid = member.gid
               AND revision_projection.ready = 1
-             JOIN variant_evaluation_scoreable_revision_terminals AS scoreable_terminal
-               ON scoreable_terminal.gid = member.gid
+              AND revision_projection.is_terminal = 1
              WHERE member.group_id=:group_id AND member.membership_state='confirmed'
                AND NOT EXISTS (
                  SELECT 1 FROM json_each(:score_json, '$.scoring_snapshot') AS snap

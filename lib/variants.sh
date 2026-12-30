@@ -1590,13 +1590,8 @@ variants_validate_review_id() {
   }
 }
 
-# Return the identity/revision projection needed by variants_pending_reviews_json as
-# CTEs.  The persistent identity views are intentionally not used here: the
-# schema-28 revision view expands every gallery and SQLite cannot resolve its
-# nested classified_members CTE reliably on all supported versions.  Seeding
-# the terminal lookup from review and active-membership GIDs keeps this read
-# projection bounded by the affected rows and, because db_query enables PRAGMA
-# query_only, it cannot materialize durable reconciliation state.
+# Seed the revision projection from pending reviews. Keep all derived
+# membership and visibility data in the read connection.
 variants_pending_reviews_json() {
   local committed_archive_gids='[]'
 
@@ -1861,15 +1856,14 @@ variants_pending_reviews_json() {
              ON candidate_terminal.revision_gid = candidate_gallery.gid
            LEFT JOIN galleries AS candidate_current
              ON candidate_current.gid = COALESCE(candidate_terminal.terminal_gid, candidate_gallery.gid)
-          WHERE ((review.review_type='winner' AND review.status='pending'
+          WHERE (review.review_type='winner' AND review.status='pending'
                   AND review.superseded_at IS NULL
                   AND grouped.identity_active=1
-                  AND grouped.desired_rating=11)
-                  OR review.id IN (SELECT review_id FROM identity_actionable_review))
-            AND EXISTS (
-              SELECT 1 FROM identity_review_visibility AS visibility
-               WHERE visibility.review_id=review.id
-                 AND visibility.is_visible=1)
+                  AND grouped.desired_rating=11
+                  AND EXISTS (
+                    SELECT 1 FROM identity_review_visibility AS visibility
+                     WHERE visibility.review_id=review.id AND visibility.is_visible=1))
+             OR review.id IN (SELECT review_id FROM identity_actionable_review)
           ORDER BY review.id
        );
      "

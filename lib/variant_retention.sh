@@ -251,14 +251,9 @@ variants_retention_recover_archive_staging() {
 # projection. These rows preserve migration 028's predecessor fallback and
 # blocked-component behavior without expanding its global view.
 variants_retention_archive_source_ctes_sql() {
-  local revision_relation="${1:-evaluation_revision_projection}"
-  local scoreable_relation="${2:-evaluation_scoreable_revision_terminals}"
+  local revision_relation="${1:-revision_projection}"
   case "${revision_relation}" in
-  evaluation_revision_projection|variant_action_revision_projection) ;;
-  *) return 2 ;;
-  esac
-  case "${scoreable_relation}" in
-  evaluation_scoreable_revision_terminals|variant_action_scoreable_revision_terminals) ;;
+  revision_projection|variant_action_revision_projection) ;;
   *) return 2 ;;
   esac
   cat <<SQL
@@ -295,16 +290,17 @@ archive_rows AS (
    WHERE member.membership_state='confirmed'
      AND length(COALESCE(gallery.file_path,''))>0
 ), archive_source AS (
-  SELECT scoreable_terminal.gid,
-         scoreable_terminal.terminal_gid,
-         scoreable_terminal.component_gid,
+  SELECT terminal.revision_gid AS gid,
+         terminal.terminal_gid,
+         terminal.component_gid,
          ranked.archive_gid,
          ranked.file_path,
-         CASE WHEN ranked.archive_gid=scoreable_terminal.gid THEN 1 ELSE 0 END AS is_effective,
+         CASE WHEN ranked.archive_gid=terminal.revision_gid THEN 1 ELSE 0 END AS is_effective,
          COALESCE(ranked.rank,0) AS archive_rank
-    FROM ${scoreable_relation} AS scoreable_terminal
+    FROM ${revision_relation} AS terminal
     LEFT JOIN ranked
-      ON ranked.gid=scoreable_terminal.gid AND ranked.rank=1
+      ON ranked.gid=terminal.revision_gid AND ranked.rank=1
+   WHERE terminal.ready=1 AND terminal.is_terminal=1
   UNION ALL
   SELECT blocked.gid,blocked.terminal_gid,blocked.component_gid,
          blocked.archive_gid,blocked.file_path,blocked.is_effective,
@@ -342,8 +338,7 @@ variants_retention_archive_source_snapshot() {
     "${target_sql}" \
     ".parameter set :eligible_only ${eligible_only}" \
     "$(variants_revision_projection_sql retention),
-     $(variants_retention_archive_source_ctes_sql \
-       evaluation_revision_projection evaluation_scoreable_revision_terminals)
+     $(variants_retention_archive_source_ctes_sql)
        SELECT grouped.id || char(9) || grouped.canonical_gid || char(9) ||
             COALESCE(archive_source.archive_gid,'') || char(9) ||
             COALESCE(archive_source.file_path,'')

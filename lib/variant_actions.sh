@@ -16,15 +16,9 @@ variants_actions_archive_projection_sql() {
   cat <<SQL
 CREATE TEMP TABLE variant_action_revision_projection AS
   $(variants_revision_projection_sql retention)
-  SELECT * FROM evaluation_revision_projection;
-CREATE TEMP TABLE variant_action_scoreable_revision_terminals AS
-  SELECT revision_gid,terminal_gid AS gid,terminal_gid,component_gid,
-         component_size,component_gids,edge_provenance,is_terminal
-    FROM variant_action_revision_projection
-   WHERE ready=1 AND is_terminal=1;
+  SELECT * FROM revision_projection;
 CREATE TEMP TABLE variant_action_archive_source AS
-  WITH $(variants_retention_archive_source_ctes_sql \
-    variant_action_revision_projection variant_action_scoreable_revision_terminals)
+  WITH $(variants_retention_archive_source_ctes_sql variant_action_revision_projection)
   SELECT * FROM archive_source;
 SQL
 }
