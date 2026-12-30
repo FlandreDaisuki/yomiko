@@ -222,120 +222,6 @@ metrics_help_and_type() {
 EOF
 }
 
-# Materialize the revision snapshot and active membership used by gallery-status
-# metrics once per read-only SQLite connection. The persistent schema-28 views
-# recursively expand the entire gallery table for every consumer; the request
-# path uses this target-seeded projection instead. Metrics seeds every gallery
-# to identify current terminals, including incomplete or blocked ones.
-metrics_request_snapshot_sql() {
-  cat <<SQL
-CREATE TEMP TABLE metrics_revision_projection AS
-$(variants_revision_projection_sql status)
-SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
-       is_terminal,blocked_reason,component_gids
-  FROM revision_projection;
-CREATE TEMP TABLE metrics_ready_revision_terminals AS
--- MIN does not preserve integer affinity. Set it before indexing the GID.
-SELECT CAST(terminal_gid AS INTEGER) AS gid
-  FROM metrics_revision_projection
- WHERE ready=1 AND is_terminal=1;
-CREATE INDEX metrics_ready_revision_terminals_gid
-    ON metrics_ready_revision_terminals(gid);
-
-CREATE INDEX metrics_revision_projection_revision_gid
-    ON metrics_revision_projection(revision_gid);
-CREATE TEMP VIEW revision_projection AS
-SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
-       is_terminal,blocked_reason,component_gids,NULL AS edge_provenance
-  FROM metrics_revision_projection;
-CREATE TEMP VIEW scoreable_revision_terminals AS
-SELECT gid FROM metrics_ready_revision_terminals;
-
-CREATE TEMP TABLE metrics_identity_active_membership AS
-SELECT member.gid,
-       member.group_id AS active_group_id
-  FROM gallery_variants AS member
-  JOIN variant_groups AS grouped
-    ON grouped.id=member.group_id AND grouped.identity_active=1
- WHERE member.membership_state='confirmed'
-   AND EXISTS (SELECT 1
-                 FROM metrics_ready_revision_terminals AS scoreable
-                WHERE scoreable.gid=member.gid);
-CREATE INDEX metrics_identity_active_membership_gid
-    ON metrics_identity_active_membership(gid);
-
-CREATE TEMP TABLE metrics_review_projection_cache(
-  kind TEXT NOT NULL,
-  key_id INTEGER,
-  group_id INTEGER,
-  source_gid INTEGER,
-  candidate_gid INTEGER,
-  low_class_gid INTEGER,
-  high_class_gid INTEGER,
-  source_class_size INTEGER,
-  candidate_class_size INTEGER,
-  owner_is_active INTEGER,
-  is_visible INTEGER,
-  superseded_at TEXT,
-  implied_decision TEXT,
-  supporting_review_id INTEGER,
-  rank INTEGER,
-  terminal_gid INTEGER,
-  component_gid INTEGER,
-  component_size INTEGER,
-  ready INTEGER,
-  is_terminal INTEGER,
-  blocked_reason TEXT,
-  component_gids TEXT,
-  edge_provenance TEXT
-);
-INSERT INTO metrics_review_projection_cache(
-  kind,key_id,group_id,source_gid,candidate_gid,low_class_gid,
-  high_class_gid,source_class_size,candidate_class_size,owner_is_active,
-  is_visible,superseded_at,implied_decision,supporting_review_id,rank,
-  terminal_gid,component_gid,component_size,ready,is_terminal,
-  blocked_reason,component_gids,edge_provenance
-)
-$(variants_review_identity_projection_sql);
-CREATE INDEX metrics_review_projection_cache_kind_key_idx
-    ON metrics_review_projection_cache(kind,key_id);
-CREATE TEMP VIEW identity_review_visibility AS
-SELECT key_id AS review_id,is_visible
-  FROM metrics_review_projection_cache
- WHERE kind='visibility';
-CREATE TEMP VIEW identity_pending_candidate AS
-SELECT key_id AS review_id,group_id,source_gid,candidate_gid,
-       low_class_gid,high_class_gid,source_class_size,candidate_class_size,
-       owner_is_active,is_visible,superseded_at,implied_decision,
-       supporting_review_id,rank
-  FROM metrics_review_projection_cache
- WHERE kind='pending';
-CREATE TEMP TABLE metrics_actionable_reviews(
-  review_type TEXT PRIMARY KEY,
-  value INTEGER NOT NULL
-);
-INSERT INTO metrics_actionable_reviews
-SELECT 'candidate_identity', COUNT(*)
-  FROM identity_pending_candidate
- WHERE implied_decision IS NULL
-   AND is_visible=1
-   AND rank=1
-   AND superseded_at IS NULL
-UNION ALL
-SELECT 'winner', COUNT(*)
-  FROM variant_reviews AS winner
-  JOIN identity_review_visibility AS visibility
-    ON visibility.review_id=winner.id
-  JOIN variant_groups AS grouped ON grouped.id=winner.group_id
- WHERE winner.review_type='winner'
-   AND winner.status='pending'
-   AND winner.superseded_at IS NULL
-   AND grouped.identity_active=1
-   AND grouped.desired_rating=11
-   AND visibility.is_visible=1;
-SQL
-}
-
 # TODO(metrics): Restore an oldest runnable-job age metric if an operator alert
 # needs the age of currently due queued jobs.
 # TODO(metrics): Restore an oldest runnable-action age metric if an operator
@@ -383,6 +269,9 @@ action_statuses(status) AS (
   VALUES ('pending'), ('in_flight'), ('succeeded'), ('retryable_error'),
          ('permanent_error'), ('configuration_error'), ('superseded')
 ),
+review_types(review_type) AS (
+  VALUES ('candidate_identity'), ('winner')
+),
 gallery_statuses(precedence, state) AS (
   VALUES (1, 'rated_11_variant_canonical'),
          (2, 'rated_11_variant_alternate'),
@@ -408,20 +297,9 @@ active_variant_roles(gid, state) AS (
              THEN 'canonical_selection_unresolved'
            ELSE 'rated_under_11_variant_grouped_galleries'
          END AS state
-    FROM metrics_identity_active_membership AS active
+    FROM identity_active_membership AS active
     JOIN variant_groups AS grouped ON grouped.id = active.active_group_id
    GROUP BY active.gid
-),
-actionable_identity_candidates(gid) AS (
-  SELECT DISTINCT revision.terminal_gid
-    FROM identity_pending_candidate AS pending
-    JOIN metrics_revision_projection AS revision
-      ON revision.revision_gid = pending.candidate_gid
-   WHERE pending.implied_decision IS NULL
-     AND pending.is_visible=1
-     AND pending.rank=1
-     AND pending.superseded_at IS NULL
-     AND revision.ready=1
 ),
 different_book_endpoints(gid) AS (
   SELECT pair.low_gid
@@ -440,10 +318,8 @@ gallery_status_projection(gid, state) AS (
   SELECT gallery.gid,
          CASE
            WHEN roles.state IS NOT NULL THEN roles.state
-           WHEN EXISTS (
-             SELECT 1
-               FROM actionable_identity_candidates AS candidate
-              WHERE candidate.gid = gallery.gid
+           WHEN gallery.gid IN (
+             SELECT candidate_gid FROM actionable_reviews WHERE review_type='candidate_identity'
            ) THEN 'candidate_identity_review_pending'
            WHEN EXISTS (
              SELECT 1
@@ -467,7 +343,7 @@ gallery_status_projection(gid, state) AS (
              THEN 'hath_requested'
            ELSE 'unclassified'
          END
-    FROM metrics_revision_projection AS terminal
+    FROM review_revisions AS terminal
     JOIN galleries AS gallery ON gallery.gid=terminal.revision_gid
     LEFT JOIN active_variant_roles AS roles ON roles.gid = gallery.gid
    WHERE terminal.is_terminal=1
@@ -626,9 +502,6 @@ blocked_publication_counts(reason, value) AS (
     LEFT JOIN variant_discovery_runs AS run
       ON run.status IN ('running','retryable')
    GROUP BY reasons.reason
-),
-actionable_review_counts AS (
-  SELECT review_type, value FROM metrics_actionable_reviews
 ),
 group_counts AS (
   SELECT COUNT(*) AS value
@@ -837,8 +710,10 @@ UNION ALL
 SELECT 54, 'yomiko_uploader_revision_publication_blocked', reason, '', '', value
   FROM blocked_publication_counts
 UNION ALL
-SELECT 59, 'yomiko_variant_actionable_reviews', review_type, '', '', value
-  FROM actionable_review_counts
+SELECT 59, 'yomiko_variant_actionable_reviews', types.review_type, '', '', COUNT(card.review_id)
+  FROM review_types AS types
+  LEFT JOIN actionable_reviews AS card USING(review_type)
+ GROUP BY types.review_type
 UNION ALL
 SELECT 61, 'yomiko_variant_groups', '', '', '', value FROM group_counts
 UNION ALL
@@ -859,7 +734,7 @@ SELECT 70, 'yomiko_raw_galleries_rows', '', '', '', COUNT(*)
   FROM galleries
 UNION ALL
 SELECT 71, 'yomiko_galleries', '', '', '', COUNT(*)
-  FROM metrics_revision_projection
+  FROM review_revisions
  WHERE is_terminal=1
 ORDER BY 1, 2, 3, 4, 5;
 EOF
@@ -888,22 +763,13 @@ metrics_emit_payload() {
   # character and collapses the empty fields in rows such as
   # `schema_version\t''\t''\t''\tvalue`.
   local metrics_separator=$'\x1f'
-  local rows
-  local requested_gids metrics_query
-  # The projection SQL accepts its GID seed as bound JSON, so enumerate that
-  # seed before opening the scrape transaction. A gallery inserted between seed
-  # enumeration and BEGIN is reflected on the next scrape or temporarily falls
-  # into residual classification. A same-connection transactional seed would
-  # remove this window. From BEGIN through COMMIT, the revision snapshot, active
-  # membership, and exported rows share one read view.
-  requested_gids="$(db_query "SELECT COALESCE(json_group_array(gid),json('[]')) FROM galleries;")" || return 1
+  local rows metrics_query
   metrics_query="$(metrics_sql)
 COMMIT;"
   if ! rows="$(db_query \
-    ".parameter set :requested_gids $(db_parameter_text "${requested_gids}")" \
     '.mode list' ".separator ${metrics_separator}" '.headers off' \
     'BEGIN;' \
-    "$(metrics_request_snapshot_sql)" \
+    "$(variants_actionable_reviews_sql metrics)" \
     "${metrics_query}")"; then
     return 1
   fi

@@ -1599,135 +1599,27 @@ variants_pending_reviews_json() {
     committed_archive_gids="$(variants_retention_committed_archive_gids_json)" || return
   fi
 
-  # The review queue is a read projection.  Identity reconciliation is owned
-  # by the mutating transitions (discovery, resolution, and ungroup); a GET
-  # must not acquire the global writer gate or materialize the projection.
   db_query \
     ".parameter set :committed_archive_gids $(db_parameter_text "${committed_archive_gids}")" \
-    "CREATE TEMP TABLE review_projection_cache(
-       kind TEXT NOT NULL,
-       key_id INTEGER,
-       group_id INTEGER,
-       source_gid INTEGER,
-       candidate_gid INTEGER,
-       low_class_gid INTEGER,
-       high_class_gid INTEGER,
-       source_class_size INTEGER,
-       candidate_class_size INTEGER,
-       owner_is_active INTEGER,
-       is_visible INTEGER,
-       superseded_at TEXT,
-       implied_decision TEXT,
-       supporting_review_id INTEGER,
-       rank INTEGER,
-       terminal_gid INTEGER,
-       component_gid INTEGER,
-       component_size INTEGER,
-       ready INTEGER,
-       is_terminal INTEGER,
-       blocked_reason TEXT,
-       component_gids TEXT,
-       edge_provenance TEXT
-     );" \
-    "INSERT INTO review_projection_cache(
-       kind,key_id,group_id,source_gid,candidate_gid,low_class_gid,
-       high_class_gid,source_class_size,candidate_class_size,owner_is_active,
-       is_visible,superseded_at,implied_decision,supporting_review_id,rank,
-       terminal_gid,component_gid,component_size,ready,is_terminal,
-       blocked_reason,component_gids,edge_provenance)
-     $(variants_revision_projection_sql review)
-       SELECT 'revision',revision_gid,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
-            NULL,NULL,NULL,NULL,NULL,terminal_gid,component_gid,component_size,
-            ready,is_terminal,blocked_reason,component_gids,edge_provenance
-       FROM revision_projection;" \
-    "CREATE TEMP VIEW revision_projection AS
-       SELECT key_id AS revision_gid,terminal_gid,component_gid,component_size,
-              ready,is_terminal,blocked_reason,component_gids,edge_provenance
-         FROM review_projection_cache
-        WHERE kind='revision';
-     CREATE TEMP VIEW scoreable_revision_terminals AS
-       SELECT revision_gid,terminal_gid AS gid,terminal_gid,component_gid,
-              component_size,component_gids,edge_provenance,is_terminal
-         FROM revision_projection
-        WHERE ready=1 AND is_terminal=1;" \
-    "INSERT INTO review_projection_cache(
-       kind,key_id,group_id,source_gid,candidate_gid,low_class_gid,
-       high_class_gid,source_class_size,candidate_class_size,owner_is_active,
-       is_visible,superseded_at,implied_decision,supporting_review_id,rank,
-       terminal_gid,component_gid,component_size,ready,is_terminal,
-       blocked_reason,component_gids,edge_provenance)
-     $(variants_review_identity_projection_sql);" \
-    "CREATE INDEX review_projection_cache_kind_key_idx
-       ON review_projection_cache(kind,key_id);" \
-    "CREATE TEMP VIEW identity_review_visibility AS
-       SELECT key_id AS review_id,is_visible
-         FROM review_projection_cache
-        WHERE kind='visibility';
-     CREATE TEMP VIEW identity_pending_candidate AS
-       SELECT key_id AS review_id,group_id,source_gid,candidate_gid,
-              low_class_gid,high_class_gid,source_class_size,candidate_class_size,
-              owner_is_active,is_visible,superseded_at,implied_decision,
-              supporting_review_id,rank
-         FROM review_projection_cache
-        WHERE kind='pending';
-     CREATE TEMP VIEW identity_actionable_review AS
-       SELECT key_id AS review_id,low_class_gid,high_class_gid
-         FROM review_projection_cache
-        WHERE kind='actionable';" \
+    'BEGIN;' \
+    "$(variants_actionable_reviews_sql review)" \
     "SELECT json_object(
-       'actionable_count',
-         (SELECT COUNT(*) FROM identity_pending_candidate
-           WHERE implied_decision IS NULL
-             AND is_visible=1
-             AND rank=1
-             AND superseded_at IS NULL)
-         + (SELECT COUNT(*) FROM variant_reviews AS winner
-             JOIN identity_review_visibility AS visibility
-               ON visibility.review_id=winner.id
-             WHERE winner.review_type='winner' AND winner.status='pending'
-               AND winner.superseded_at IS NULL
-               AND EXISTS (SELECT 1 FROM variant_groups AS grouped
-                             WHERE grouped.id=winner.group_id
-                               AND grouped.identity_active=1
-                               AND grouped.desired_rating=11)
-               AND visibility.is_visible=1),
+       'actionable_count',COUNT(*),
        'reviews',COALESCE(json_group_array(json(review_json)),json('[]')))
        FROM (
-         SELECT review.id AS review_id,
-                json_object(
+         SELECT json_object(
            'id', review.id,
-           'review_type', review.review_type,
-           'source_gid', grouped.source_gid,
-           'candidate_gid', review.candidate_gid,
-           'covered_review_count', CASE
-             WHEN review.review_type='candidate_identity'
-              AND EXISTS (
-                    SELECT 1 FROM identity_pending_candidate AS actionable
-                     WHERE actionable.review_id=review.id
-                       AND actionable.implied_decision IS NULL
-                       AND actionable.is_visible=1
-                       AND actionable.rank=1
-                       AND actionable.superseded_at IS NULL)
-             THEN (SELECT COUNT(*) FROM identity_pending_candidate AS covered
-                    JOIN identity_pending_candidate AS current
-                      ON current.review_id=review.id
-                   WHERE covered.low_class_gid=current.low_class_gid
-                     AND covered.high_class_gid=current.high_class_gid
-                     AND covered.is_visible=1)
-             ELSE NULL END,
-           'source_class_size', CASE
-             WHEN review.review_type='candidate_identity'
-             THEN (SELECT source_class_size FROM identity_pending_candidate
-                    WHERE review_id=review.id) ELSE NULL END,
-           'candidate_class_size', CASE
-             WHEN review.review_type='candidate_identity'
-             THEN (SELECT candidate_class_size FROM identity_pending_candidate
-                    WHERE review_id=review.id) ELSE NULL END,
+           'review_type', card.review_type,
+           'source_gid', card.source_gid,
+           'candidate_gid', card.candidate_gid,
+           'covered_review_count', card.covered_review_count,
+           'source_class_size', card.source_class_size,
+           'candidate_class_size', card.candidate_class_size,
            'status', lifecycle.projected_status,
            'decision', review.decision,
            'resolution', lifecycle.resolution,
            'canonical_gid', review.canonical_gid,
-           'evidence', CASE WHEN review.review_type = 'candidate_identity'
+           'evidence', CASE WHEN card.review_type = 'candidate_identity'
              THEN json(json_remove(
                review.evidence_json,
                '$.source_snapshot.tags',
@@ -1759,7 +1651,7 @@ variants_pending_reviews_json() {
                                                'thumb',source_current.thumb),
              'historical', json(COALESCE(
                json_remove(json_extract(review.evidence_json,'$.source_snapshot'), '$.tags'),
-               json_object('gid',source_gallery.gid)
+               json_object('gid',card.source_gid)
              )),
              'current', json_object(
                'gid',source_current.gid,
@@ -1774,7 +1666,7 @@ variants_pending_reviews_json() {
                                    THEN 'archived' ELSE 'not_archived' END
              )
            ),
-           'candidate', CASE WHEN review.candidate_gid IS NULL THEN NULL ELSE json_object(
+           'candidate', CASE WHEN card.candidate_gid IS NULL THEN NULL ELSE json_object(
              'gid', candidate_current.gid,
              'token', candidate_current.token,
              'title', candidate_current.title,
@@ -1795,7 +1687,7 @@ variants_pending_reviews_json() {
                                                'thumb',candidate_current.thumb),
              'historical', json(COALESCE(
                json_remove(json_extract(review.evidence_json,'$.candidate_snapshot'), '$.tags'),
-               json_object('gid',candidate_gallery.gid)
+               json_object('gid',card.candidate_gid)
              )),
              'current', json_object(
                'gid',candidate_current.gid,
@@ -1841,32 +1733,14 @@ variants_pending_reviews_json() {
            'created_at', review.created_at,
            'resolved_at', COALESCE(review.resolved_at, review.superseded_at)
          ) AS review_json
-           FROM variant_reviews AS review
-           JOIN variant_review_product_lifecycle AS lifecycle
-             ON lifecycle.review_id = review.id
-           JOIN variant_groups AS grouped ON grouped.id = review.group_id
-           JOIN galleries AS source_gallery ON source_gallery.gid = grouped.source_gid
-           LEFT JOIN revision_projection AS source_terminal
-             ON source_terminal.revision_gid = source_gallery.gid
-           LEFT JOIN galleries AS source_current
-             ON source_current.gid = COALESCE(source_terminal.terminal_gid, source_gallery.gid)
-           LEFT JOIN galleries AS candidate_gallery
-             ON candidate_gallery.gid = review.candidate_gid
-           LEFT JOIN revision_projection AS candidate_terminal
-             ON candidate_terminal.revision_gid = candidate_gallery.gid
-           LEFT JOIN galleries AS candidate_current
-             ON candidate_current.gid = COALESCE(candidate_terminal.terminal_gid, candidate_gallery.gid)
-          WHERE (review.review_type='winner' AND review.status='pending'
-                  AND review.superseded_at IS NULL
-                  AND grouped.identity_active=1
-                  AND grouped.desired_rating=11
-                  AND EXISTS (
-                    SELECT 1 FROM identity_review_visibility AS visibility
-                     WHERE visibility.review_id=review.id AND visibility.is_visible=1))
-             OR review.id IN (SELECT review_id FROM identity_actionable_review)
-          ORDER BY review.id
+           FROM actionable_reviews AS card
+           JOIN variant_reviews AS review ON review.id=card.review_id
+           JOIN variant_review_product_lifecycle AS lifecycle ON lifecycle.review_id=review.id
+           JOIN galleries AS source_current ON source_current.gid=card.source_gid
+           LEFT JOIN galleries AS candidate_current ON candidate_current.gid=card.candidate_gid
+          ORDER BY card.review_id
        );
-     "
+     COMMIT;"
 }
 
 # Resolve one pending review. The context INSERT is intentionally narrow: it

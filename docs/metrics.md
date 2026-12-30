@@ -155,14 +155,17 @@ the status partition. Keep the database partition separate from the userscript
 `yomiko_variant_actionable_reviews{review_type}` reports the current card count
 from the same pending-review projection used by the read-only CLI/API. It emits
 exactly two series, `candidate_identity` and `winner`, including zero values.
-Candidate rows are counted only when they are visible, not implied by an
-existing identity relation, and are the representative for their class pair;
-winner rows must be pending, unsuperseded, visible, and owned by a current
-rating-11 identity group. The renderer reuses the request-local materialized
-revision snapshot and review identity projection instead of the recursive global
-`variant_identity_actionable_review` view. The `actionable_count` returned by
-`yomiko variants pending-reviews` and the pending-review API equals the sum of
-the two series.
+Each request builds the temporary table `actionable_reviews` once. The
+queue shows at most one candidate card for each pair of identity classes.
+It excludes pairs in the same class and pairs with a known `different_book`
+decision. The source and candidate must be scoreable terminals. A winner
+card requires an active rating-11 identity group. Its source and all choices
+must be scoreable terminals. The queue excludes superseded cards.
+
+For the same database state, the sum of the two series equals both
+`actionable_count` and the number of cards in the CLI or API response.
+Two cards can refer to the same candidate gallery. The gallery status
+count includes that gallery only once, and only if no earlier state applies.
 
 The `review_state_mismatch` member of
 `yomiko_variant_invariant_violations` remains unexposed. Restoring the current

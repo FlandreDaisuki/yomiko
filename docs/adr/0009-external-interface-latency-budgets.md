@@ -114,8 +114,10 @@ This can cause repeated scans even when an index exists.
 
 The shared `valid_edges` query in `lib/variant_projection.sh` restores integer
 affinity for `from_gid` and `to_gid` after the reference checks.
-The metrics query restores it for
-`terminal_gid` when it builds `metrics_ready_revision_terminals`.
+The queue and metrics store revision GIDs in the integer primary key of
+`review_revisions`. For a scoreable terminal, `revision_gid` equals
+`terminal_gid`. The `review_scoreable_terminals` view uses this key for GID
+lookups.
 See the SQLite rules for [expression affinity](https://sqlite.org/datatype3.html#affinity_of_expressions)
 and [integer conversion](https://sqlite.org/lang_expr.html#castexpr).
 
@@ -131,10 +133,10 @@ of the production surface.
 | --- | --- | --- | --- |
 | `GET /health` (`/api/health.sh`) | Direct health response | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep: cold `0.007770s`; 20-warm p95 `0.011301s`. |
 | `GET /yomiko.user.js` (`/api/install_userscript.sh`) | Render and serve the userscript | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep: cold `0.017117s`; 20-warm p95 `0.040838s`. |
-| `GET /metrics` (`/api/metrics.sh`) | `yomiko metrics` | Strict `<500ms` | On 2026-12-29, the schema-32 test database had 3,010 galleries. The first request took `0.332068s`. The p95 for 20 warm requests was `0.384229s`. Each response had HTTP status 200 and 24,246 bytes. |
+| `GET /metrics` (`/api/metrics.sh`) | `yomiko metrics` | Strict `<500ms` | On 2026-12-30, the schema-33 test database had 3,015 galleries. The first request took `0.228224s`. The p95 for 20 warm requests was `0.253301s`. Each response had HTTP status 200 and 24,246 bytes. |
 | `GET /api/galleries.sh` | `yomiko gallery-status <gids...>` | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep: one GID, cold `0.166074s`, p95 `0.190920s`; response 419 B. |
 | `GET /api/pending_feedback_galleries.sh` | Bounded `yomiko list --format json --pending-feedback --artist-sorting`, followed by one batched `yomiko internal archive-paths <gid...>` lookup | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep: cold `0.156562s`; 20-warm p95 `0.222909s`; response 18,567 B. |
-| `GET /api/pending_variant_reviews.sh` | `yomiko variants pending-reviews` | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep: cold `0.251844s`; 20-warm p95 `0.316791s`; response 210,513 B. |
+| `GET /api/pending_variant_reviews.sh` | `yomiko variants pending-reviews` | Strict `<500ms` | On 2026-12-30, the queue had 21 candidate cards and 21 winner cards. The first request took `0.168728s`. The p95 for 20 warm requests was `0.205535s`. Each response had HTTP status 200 and 210,513 bytes. |
 | `PUT /api/review_resolve.sh` | `yomiko variants resolve` | Strict `<500ms` for representative local decisions | Latest 2026-10-07 schema-32 sweep, 21 fresh cards per decision: different-book cold/p95 `0.263418s`/`0.357126s`; same-book `0.361092s`/`0.372463s`; winner `0.186270s`/`0.234275s`. |
 | `PUT /api/feedback.sh`, ratings 1–11 | Local identity feedback and durable enqueue path; no synchronous remote rating/favorite request | Strict `<500ms` | Latest 2026-10-07 schema-32 sweep, cold/p95: ratings 8 `0.150406s`/`0.229603s`; 9 `0.152284s`/`0.231616s`; 10 `0.088601s`/`0.224558s`; 11 `0.105364s`/`0.225045s`; grouped 3 `0.164326s`/`0.253904s`; fresh ungrouped 3 `0.185430s`/`0.203467s`. |
 | `POST /api/update_cookies.sh` | `yomiko login --cookie`; validates against ExHentai | Exempt from strict `<500ms` | Synchronous provider wait and response behavior are retained by user decision. |

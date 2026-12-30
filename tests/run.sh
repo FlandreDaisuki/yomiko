@@ -8528,54 +8528,100 @@ EOF
 	assert_failure metrics_emit_payload >/dev/null 2>&1
 }
 
+assert_actionable_review_counts() (
+	local candidates="$1" winners="$2" galleries="$3"
+	local lock_path lock_fd before after output pending_output
+	local YOMIKO_DB_WRITER_GATE_TIMEOUT_MS=100
+
+	# Both readers must succeed while another writer holds the gate.
+	lock_path="$(db_writer_lock_path)" || return 1
+	exec {lock_fd}>>"${lock_path}" || return 1
+	flock -n "${lock_fd}" || return 1
+	before="$(sqlite3 -readonly "${DB_PATH}" .dump | sha256sum)" || return 1
+	output="$(metrics_emit_payload)" || return 1
+	pending_output="$(variants_pending_reviews_json)" || return 1
+	after="$(sqlite3 -readonly "${DB_PATH}" .dump | sha256sum)" || return 1
+	assert_eq "${before}" "${after}" || return 1
+
+	assert_eq '2' "$(grep -c '^yomiko_variant_actionable_reviews{' <<<"${output}")" || return 1
+	assert_eq "${candidates}" "$(awk '/^yomiko_variant_actionable_reviews[{]review_type="candidate_identity"[}] / {print $NF}' \
+		<<<"${output}")" || return 1
+	assert_eq "${winners}" "$(awk '/^yomiko_variant_actionable_reviews[{]review_type="winner"[}] / {print $NF}' \
+		<<<"${output}")" || return 1
+	assert_eq "${galleries}" "$(awk '/^yomiko_gallery_status[{]state="candidate_identity_review_pending"[}] / {print $NF}' \
+		<<<"${output}")" || return 1
+	jq -e --argjson candidates "${candidates}" --argjson winners "${winners}" '
+		.actionable_count == ($candidates + $winners) and .actionable_count == (.reviews | length) and
+		([.reviews[] | select(.review_type == "candidate_identity")] | length) == $candidates and
+		([.reviews[] | select(.review_type == "winner")] | length) == $winners
+	' <<<"${pending_output}" >/dev/null
+)
+
 test_metrics_actionable_reviews_match_pending_queue() {
 	command -v sqlite3 >/dev/null || return 0
 
-	local output pending_output metric_count queue_count
-	prepare_variant_runtime_test actionable-review-metrics || return 1
-	db_write "UPDATE galleries
-		SET tags='[\"language:chinese\",\"other:tankoubon\"]',
-		    file_count=10, favorite_count=1, rating_count=1
-		WHERE gid IN (101,102);
-		INSERT INTO galleries(
-			gid,token,title,tags,file_count,favorite_count,rating_count)
-		VALUES(103,'token-103','Winner source',
-			'[\"language:chinese\",\"other:tankoubon\"]',10,1,1);
-		INSERT INTO variant_groups(
-			id,source_gid,desired_rating,is_active,identity_active,review_state)
-		VALUES(1,101,11,1,1,'none'),(2,103,11,1,1,'none');
-		INSERT INTO gallery_variants(
-			group_id,gid,membership_state,decision_source,evidence_json)
-		VALUES(1,101,'confirmed','automatic','{}'),(2,103,'confirmed','automatic','{}');
+	prepare_variant_runtime_test identity-actionable-review-metrics || return 1
+	assert_actionable_review_counts 0 0 0 || return 1
+
+	# An inactive owner can have the only visible review for a pair.
+	db_write "INSERT INTO galleries(gid,token,title,tags,file_count,favorite_count,rating_count)
+		VALUES(103,'token-103','Winner source','[\"language:chinese\",\"other:tankoubon\"]',10,1,1),
+		      (104,'token-104','Winner choice','[\"language:chinese\",\"other:tankoubon\"]',10,1,1),
+		      (105,'token-105','Previous source','[\"language:chinese\",\"other:tankoubon\"]',10,1,1);
+		INSERT INTO variant_groups(id,source_gid,desired_rating,is_active,identity_active,review_state)
+		VALUES(1,101,11,1,1,'none'),(2,103,11,1,1,'none'),(3,105,11,0,0,'none');
+		INSERT INTO gallery_variants(group_id,gid,membership_state,decision_source,evidence_json)
+		VALUES(1,101,'confirmed','automatic','{}'),(2,103,'confirmed','automatic','{}'),
+		      (2,104,'confirmed','automatic','{}');
 		INSERT INTO variant_reviews(
 			review_type,group_id,candidate_gid,policy_revision_id,
 			matching_revision,evidence_json,choices_json)
-		SELECT 'candidate_identity',1,102,id,${VARIANTS_MATCHING_REVISION},'{}','[101,102]'
+		SELECT 'candidate_identity',3,102,id,${VARIANTS_MATCHING_REVISION},'{}','[105,102]'
 		  FROM variant_policy_revisions WHERE is_active=1;
 		INSERT INTO variant_evaluations(
 			group_id,policy_revision_id,state,metadata_snapshot_json,
 			member_scores_json,canonical_gid)
-		SELECT 2,id,'completed','[]',json_array(json_object('gid',103,'score',0)),103
+		SELECT 2,id,'completed','[]',
+		       json_array(json_object('gid',103,'score',0),json_object('gid',104,'score',0)),103
 		  FROM variant_policy_revisions WHERE is_active=1;
 		UPDATE variant_groups SET active_evaluation_id=(
 			SELECT MAX(id) FROM variant_evaluations WHERE group_id=2) WHERE id=2;
 		INSERT INTO variant_reviews(
 			review_type,group_id,evaluation_id,policy_revision_id,evidence_json,choices_json)
-		SELECT 'winner',2,active_evaluation_id,policy_revision_id,'{}','[103]'
+		SELECT 'winner',2,active_evaluation_id,policy_revision_id,'{}','[103,104]'
 		  FROM variant_groups JOIN variant_evaluations
 		    ON variant_evaluations.id=variant_groups.active_evaluation_id
 		 WHERE variant_groups.id=2;" || return 1
+	assert_actionable_review_counts 1 1 1 || return 1
 
-	output="$(metrics_emit_payload)" || return 1
-	pending_output="$(variants_pending_reviews_json)" || return 1
-	queue_count="$(jq -r '.actionable_count' <<<"${pending_output}")" || return 1
-	metric_count="$(awk '/^yomiko_variant_actionable_reviews[{]/ {sum += $NF} END {print sum+0}' <<<"${output}")" || return 1
-	assert_eq '2' "$(grep -c '^yomiko_variant_actionable_reviews{' <<<"${output}")" || return 1
-	assert_contains "${output}" 'yomiko_variant_actionable_reviews{review_type="candidate_identity"} 1' || return 1
-	assert_contains "${output}" 'yomiko_variant_actionable_reviews{review_type="winner"} 1' || return 1
-	assert_contains "${output}" 'yomiko_gallery_status{state="candidate_identity_review_pending"} 1' || return 1
-	assert_eq '2' "${queue_count}" || return 1
-	assert_eq "${queue_count}" "${metric_count}" || return 1
+	# Two different class pairs can have the same candidate gallery.
+	db_write "INSERT INTO variant_reviews(
+			review_type,group_id,candidate_gid,policy_revision_id,
+			matching_revision,evidence_json,choices_json)
+		SELECT 'candidate_identity',1,102,id,${VARIANTS_MATCHING_REVISION},'{}','[101,102]'
+		  FROM variant_policy_revisions WHERE is_active=1;" || return 1
+	assert_actionable_review_counts 2 1 1 || return 1
+
+	# After a merge the active owner wins, even with a higher review ID.
+	db_write "INSERT INTO gallery_variants(group_id,gid,membership_state,decision_source,evidence_json)
+		VALUES(1,105,'confirmed','automatic','{}');" || return 1
+	assert_actionable_review_counts 1 1 1 || return 1
+	variants_pending_reviews_json | jq -e '
+		.reviews[] | select(.review_type == "candidate_identity") |
+		.source_gid == 101 and .source_class_size == 2 and .covered_review_count == 2
+	' >/dev/null || return 1
+
+	# A superseded duplicate still counts. An unscoreable choice hides its winner.
+	db_write "UPDATE variant_reviews SET superseded_at='2026-10-01T00:00:00Z' WHERE group_id=3;
+		UPDATE galleries SET file_count=NULL WHERE gid=104;" || return 1
+	assert_actionable_review_counts 1 0 1 || return 1
+	variants_pending_reviews_json | jq -e '.reviews[0].covered_review_count == 2' >/dev/null || return 1
+
+	# A read cannot promote a duplicate if the representative is superseded.
+	db_write "UPDATE variant_reviews SET superseded_at=NULL WHERE group_id=3;
+		UPDATE variant_reviews SET superseded_at='2026-10-01T00:00:00Z' WHERE group_id=1;
+		UPDATE galleries SET file_count=10 WHERE gid=104;" || return 1
+	assert_actionable_review_counts 0 1 0
 }
 
 test_metrics_gallery_status_is_exclusive_and_matches_pending_feedback() {
@@ -8696,11 +8742,11 @@ test_metrics_gallery_totals_distinguish_rows_and_revision_terminals() {
 	# Both the parent and current references point from 101 to 102.
 	gid_matches="$(db_query \
 		".parameter set :requested_gids $(db_parameter_text '[101,102,103]')" \
-		"$(metrics_request_snapshot_sql)" \
+		"$(variants_actionable_reviews_sql metrics)" \
 		"$(variants_revision_projection_sql status)
 		 SELECT (SELECT COUNT(*) FROM valid_edges
 		          WHERE from_gid='101' AND to_gid='102'),
-		        (SELECT COUNT(*) FROM scoreable_revision_terminals WHERE gid='103');")" || return 1
+		        (SELECT COUNT(*) FROM review_scoreable_terminals WHERE gid='103');")" || return 1
 	assert_eq '2|1' "${gid_matches}" || return 1
 
 	output="$(bash "${TEST_ROOT}/bin/yomiko" metrics)" || return 1

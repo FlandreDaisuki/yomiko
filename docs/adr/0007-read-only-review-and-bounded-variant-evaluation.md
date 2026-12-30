@@ -129,11 +129,11 @@ boundaries and do not become global reconciliation owners.
 ### Share one exact, bounded uploader-revision projection
 
 `variants_revision_projection_sql` in `lib/variant_projection.sh` is the shared SQL
-emitter for evaluation, review, retention, status, and list projections. Each
+emitter for evaluation, review, retention, status, list, and metrics. Each
 mode preserves the authoritative uploader-revision-chain rules from ADR-0005
 and the canonical projection names from ADR-0006. Status and list modes receive
-an explicit GID seed set; the metrics request uses status mode with the complete
-gallery set because its output is an exhaustive gallery partition.
+an explicit set of GIDs. Metrics mode reads all GIDs from `galleries` in the
+same transaction that counts the galleries and the review cards.
 
 The evaluator builds its seed set in two bounded phases:
 
@@ -269,28 +269,30 @@ repair decision; until then, every recovery query must be target-seeded and
 bounded, while retaining the archive-source and blocked-component semantics
 above.
 
-### Materialize review projection only in connection-local TEMP state
+### Build the review queue in temporary tables (updated 2026-12-30)
 
-Review mode seeds the exact shared projection from the selected review
-universe: owner source GIDs, `candidate_identity` review candidate GIDs, and
-integer GIDs from canonical-selection review `choices_json`. It then adds only
-related active confirmed members and identity-pair endpoints. It does not use
-every gallery or every identity pair as a traversal root.
+Review mode starts with the source and candidate GIDs from pending reviews.
+It also uses the integer GIDs in `choices_json` for eligible winner reviews.
+It follows revision links and includes related confirmed members of active
+identity groups and related identity pairs.
 
-`variants_reviews_json` uses one short-lived `db_query` connection:
+The queue and metrics each call `variants_actionable_reviews_sql` once per
+read transaction. Each connection uses three temporary tables.
 
-1. Materialize the exact uploader-revision projection once in a
-   connection-local TEMP cache.
-2. Derive scoreable revision terminals and the non-recursive
-   class-lifted identity, visibility, pending-review, and actionable-review
-   caches from that projection.
-3. Enable `PRAGMA query_only=ON` for the final JSON SELECT.
-4. Close the connection, which discards all TEMP state.
+1. `review_revisions` contains the revision data for the selected GIDs.
+2. `identity_active_membership` contains scoreable terminals with confirmed
+   membership in active identity groups. Metrics also uses these rows to
+   determine gallery roles.
+3. `actionable_reviews` contains one row per card. For each unknown class
+   pair, rank and count all visible candidates before you check
+   `superseded_at`. A superseded duplicate still contributes to
+   `covered_review_count`. If the representative is superseded, omit the
+   card. Only a write operation can reopen a review.
 
-This sequence performs no main-database transaction or durable write and does
-not acquire the writer gate. `all`, `pending`, and `resolved` select
-different review universes or output filters without changing the response
-schema or ordering.
+`db_query` sets `PRAGMA query_only=ON` before the final query. The queue
+counts the rows that it converts to JSON. Metrics counts the cards by type.
+Neither reader takes the writer gate or changes stored data. SQLite discards
+the temporary tables when the connection closes.
 
 ## Consequences
 

@@ -7,7 +7,7 @@
 variants_revision_projection_sql() {
   local projection_mode="${1:-evaluation}" evaluation_mode
   case "${projection_mode}" in
-  status|status_publish|list) evaluation_mode=0 ;;
+  status|status_publish|list|metrics) evaluation_mode=0 ;;
   evaluation|reconcile|resolve|resolve_identity|review|retention) evaluation_mode=1 ;;
   *) return 2 ;;
   esac
@@ -38,34 +38,47 @@ SQL
   variants_revision_components_sql "${evaluation_mode}"
 }
 
+# Use the same inputs for the queue's revision walk and both review reads.
+# Keep superseded candidates until we select the representative of each pair.
+variants_pending_review_inputs_sql() {
+  heredoc_print <<'SQL'
+selected_review AS MATERIALIZED (
+  SELECT review.id AS review_id,review.review_type,grouped.source_gid,
+         review.candidate_gid,review.choices_json,review.superseded_at,
+         grouped.identity_active AS owner_is_active
+    FROM variant_reviews AS review
+    JOIN variant_groups AS grouped ON grouped.id=review.group_id
+   WHERE review.status='pending'
+     AND (review.review_type='candidate_identity'
+       OR (review.review_type='winner' AND review.superseded_at IS NULL
+           AND grouped.identity_active=1 AND grouped.desired_rating=11))
+),
+SQL
+}
+
 variants_revision_seed_sql() {
   local projection_mode="$1"
   case "${projection_mode}" in
-  review|resolve|resolve_identity)
+  review) variants_pending_review_inputs_sql ;;
+  resolve|resolve_identity)
     heredoc_print <<'SQL'
 selected_review AS MATERIALIZED (
   SELECT grouped.source_gid,review.candidate_gid,review.review_type,review.choices_json
     FROM variant_reviews AS review
     JOIN variant_groups AS grouped ON grouped.id=review.group_id
    WHERE review.status='pending'
-SQL
-    if [[ "${projection_mode}" == review ]]; then
-      heredoc_print <<'SQL'
-     AND (review.review_type='candidate_identity'
-       OR (review.review_type='winner' AND review.superseded_at IS NULL
-           AND grouped.identity_active=1 AND grouped.desired_rating=11))
-SQL
-    else
-      heredoc_print <<'SQL'
      AND review.id=:review_id AND review.superseded_at IS NULL
+),
 SQL
-    fi
-    printf '%s\n' '),'
     ;;
   esac
 
   printf '%s\n' 'revision_seed(gid) AS MATERIALIZED ('
   case "${projection_mode}" in
+  metrics)
+    # Count all galleries in the same read transaction as the review cards.
+    printf '%s\n' '  SELECT gid FROM galleries'
+    ;;
   status|list)
     heredoc_print <<'SQL'
   SELECT gallery.gid FROM json_each(:requested_gids) AS requested
@@ -348,23 +361,57 @@ SQL
 SQL
 }
 
-# Emit the non-recursive identity/review projection after a caller has
-# materialized target-seeded revision_projection and
-# scoreable_revision_terminals TEMP views.
-variants_review_identity_projection_sql() {
+# Build one row per card in the caller's read transaction. The queue starts
+# from pending reviews. Metrics also needs every terminal for gallery status.
+variants_actionable_reviews_sql() {
+  local projection_mode="$1"
   heredoc_print <<'SQL'
+CREATE TEMP TABLE review_revisions(
+  revision_gid INTEGER PRIMARY KEY,
+  terminal_gid INTEGER,
+  component_gid INTEGER,
+  ready INTEGER,
+  is_terminal INTEGER
+);
+INSERT INTO review_revisions(revision_gid,terminal_gid,component_gid,ready,is_terminal)
+SQL
+  variants_revision_projection_sql "${projection_mode}" || return
+  heredoc_print <<'SQL'
+SELECT revision_gid,terminal_gid,component_gid,ready,is_terminal
+  FROM revision_projection;
+
+-- A terminal has revision_gid=terminal_gid. Use the integer primary key.
+CREATE TEMP VIEW review_scoreable_terminals AS
+SELECT revision_gid AS gid FROM review_revisions
+ WHERE ready=1 AND is_terminal=1;
+
+CREATE TEMP TABLE identity_active_membership AS
+SELECT member.gid,member.group_id AS active_group_id,
+       MIN(member.gid) OVER (PARTITION BY member.group_id) AS class_gid,
+       COUNT(*) OVER (PARTITION BY member.group_id) AS class_size
+  FROM gallery_variants AS member
+  JOIN variant_groups AS grouped
+    ON grouped.id=member.group_id AND grouped.identity_active=1
+  JOIN review_scoreable_terminals AS terminal ON terminal.gid=member.gid
+ WHERE member.membership_state='confirmed';
+CREATE INDEX identity_active_membership_gid ON identity_active_membership(gid);
+
+CREATE TEMP TABLE actionable_reviews(
+  review_id INTEGER PRIMARY KEY,
+  review_type TEXT NOT NULL,
+  source_gid INTEGER NOT NULL,
+  candidate_gid INTEGER,
+  covered_review_count INTEGER,
+  source_class_size INTEGER,
+  candidate_class_size INTEGER
+);
+INSERT INTO actionable_reviews(
+  review_id,review_type,source_gid,candidate_gid,
+  covered_review_count,source_class_size,candidate_class_size)
 WITH
-identity_active_membership AS MATERIALIZED (
-  SELECT member.gid,
-         MIN(member.gid) OVER (PARTITION BY member.group_id) AS class_gid,
-         COUNT(*) OVER (PARTITION BY member.group_id) AS class_size
-    FROM gallery_variants AS member
-    JOIN variant_groups AS grouped
-      ON grouped.id=member.group_id AND grouped.identity_active=1
-   WHERE member.membership_state='confirmed'
-     AND EXISTS (SELECT 1 FROM scoreable_revision_terminals AS scoreable
-                  WHERE scoreable.gid=member.gid)
-),
+SQL
+  variants_pending_review_inputs_sql
+  heredoc_print <<'SQL'
 identity_gid_class AS MATERIALIZED (
   SELECT projection.revision_gid AS gid,
          CAST(COALESCE(active.class_gid,projection.terminal_gid,projection.revision_gid)
@@ -372,95 +419,58 @@ identity_gid_class AS MATERIALIZED (
          COALESCE(active.class_size,1) AS class_size,
          projection.component_gid,
          projection.ready=1 AND projection.is_terminal=1 AS is_scoreable_terminal
-    FROM revision_projection AS projection
+    FROM review_revisions AS projection
     LEFT JOIN identity_active_membership AS active
       ON active.gid=COALESCE(projection.terminal_gid,projection.revision_gid)
 ),
-winner_visibility AS MATERIALIZED (
-  SELECT review.id AS review_id,
-         EXISTS (SELECT 1 FROM scoreable_revision_terminals WHERE gid=grouped.source_gid)
-         AND NOT EXISTS (
-           SELECT 1 FROM json_each(review.choices_json) AS choice
-            WHERE json_type(choice.value)<>'integer'
-               OR NOT EXISTS (
-                 SELECT 1 FROM scoreable_revision_terminals
-                  WHERE gid=CAST(choice.value AS INTEGER))
-         ) AS is_visible
-    FROM variant_reviews AS review
-    JOIN variant_groups AS grouped ON grouped.id=review.group_id
-   WHERE review.review_type='winner' AND review.status='pending'
-     AND review.superseded_at IS NULL
-     AND grouped.identity_active=1 AND grouped.desired_rating=11
-),
--- Same-class pairs can support a merge. Only a decision across two
--- distinct revision components can separate different classes.
-identity_class_pair AS MATERIALIZED (
-  SELECT CAST(MIN(low_class.class_gid,high_class.class_gid) AS INTEGER) AS low_class_gid,
-         CAST(MAX(low_class.class_gid,high_class.class_gid) AS INTEGER) AS high_class_gid,
-         MIN(pair.current_review_id) AS supporting_review_id
+-- Only decisions across distinct revision components can separate classes.
+different_class_pairs AS MATERIALIZED (
+  SELECT DISTINCT
+         CAST(MIN(low_class.class_gid,high_class.class_gid) AS INTEGER) AS low_class_gid,
+         CAST(MAX(low_class.class_gid,high_class.class_gid) AS INTEGER) AS high_class_gid
     FROM gallery_identity_pairs AS pair
     JOIN variant_reviews AS review ON review.id=pair.current_review_id
     JOIN identity_gid_class AS low_class ON low_class.gid=pair.low_gid
     JOIN identity_gid_class AS high_class ON high_class.gid=pair.high_gid
-   WHERE (review.decision='same_book' AND low_class.class_gid=high_class.class_gid)
-      OR (review.status='resolved' AND review.decision='different_book'
-          AND low_class.class_gid<>high_class.class_gid
-          AND NOT (low_class.component_gid IS NOT NULL
-                   AND low_class.component_gid=high_class.component_gid))
-   GROUP BY 1,2
+   WHERE review.status='resolved' AND review.decision='different_book'
+     AND low_class.class_gid<>high_class.class_gid
+     AND NOT (low_class.component_gid IS NOT NULL
+              AND low_class.component_gid=high_class.component_gid)
 ),
-identity_pending_candidate AS MATERIALIZED (
-  SELECT classified.*,
-         CASE WHEN classified.implied_decision IS NULL
-                    AND classified.is_visible=1 THEN
-           ROW_NUMBER() OVER (
-             PARTITION BY classified.low_class_gid,classified.high_class_gid
-             ORDER BY classified.is_visible DESC,
-                      classified.owner_is_active DESC,classified.review_id)
-         END AS rank
-    FROM (
-      SELECT review.id AS review_id,review.group_id,
-             grouped.source_gid,review.candidate_gid,
-             MIN(source_class.class_gid,candidate_class.class_gid) AS low_class_gid,
-             MAX(source_class.class_gid,candidate_class.class_gid) AS high_class_gid,
-             source_class.class_size AS source_class_size,
-             candidate_class.class_size AS candidate_class_size,
-             CASE WHEN grouped.identity_active=1 THEN 1 ELSE 0 END AS owner_is_active,
-             source_class.is_scoreable_terminal AND candidate_class.is_scoreable_terminal AS is_visible,
-             review.superseded_at,
-             CASE WHEN source_class.class_gid=candidate_class.class_gid
-                    THEN 'same_book'
-                  WHEN class_pair.supporting_review_id IS NOT NULL
-                    THEN 'different_book'
-                  ELSE NULL END AS implied_decision,
-             class_pair.supporting_review_id
-        FROM variant_reviews AS review
-        JOIN variant_groups AS grouped ON grouped.id=review.group_id
-        JOIN identity_gid_class AS source_class
-          ON source_class.gid=grouped.source_gid
-        JOIN identity_gid_class AS candidate_class
-          ON candidate_class.gid=review.candidate_gid
-        LEFT JOIN identity_class_pair AS class_pair
-          ON class_pair.low_class_gid=MIN(source_class.class_gid,candidate_class.class_gid)
-         AND class_pair.high_class_gid=MAX(source_class.class_gid,candidate_class.class_gid)
-       WHERE review.review_type='candidate_identity'
-         AND review.status='pending'
-    ) AS classified
+ranked_candidates AS (
+  SELECT review.review_id,review.source_gid,review.candidate_gid,review.superseded_at,
+         source.class_size AS source_class_size,candidate.class_size AS candidate_class_size,
+         ROW_NUMBER() OVER (pair ORDER BY review.owner_is_active DESC,review.review_id) AS rank,
+         COUNT(*) OVER pair AS covered_review_count
+    FROM selected_review AS review
+    JOIN identity_gid_class AS source ON source.gid=review.source_gid
+    JOIN identity_gid_class AS candidate ON candidate.gid=review.candidate_gid
+    LEFT JOIN different_class_pairs AS known
+      ON known.low_class_gid=MIN(source.class_gid,candidate.class_gid)
+     AND known.high_class_gid=MAX(source.class_gid,candidate.class_gid)
+   WHERE review.review_type='candidate_identity'
+     AND source.is_scoreable_terminal=1 AND candidate.is_scoreable_terminal=1
+     AND source.class_gid<>candidate.class_gid AND known.low_class_gid IS NULL
+  WINDOW pair AS (PARTITION BY MIN(source.class_gid,candidate.class_gid),
+                               MAX(source.class_gid,candidate.class_gid))
 )
-SELECT 'visibility',review_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
-       is_visible,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
-  FROM winner_visibility
+-- Rank and count all visible duplicates before checking the representative.
+SELECT review_id,'candidate_identity',source_gid,candidate_gid,
+       covered_review_count,source_class_size,candidate_class_size
+  FROM ranked_candidates
+ WHERE rank=1 AND superseded_at IS NULL
 UNION ALL
-SELECT 'pending',review_id,group_id,source_gid,candidate_gid,low_class_gid,
-       high_class_gid,source_class_size,candidate_class_size,owner_is_active,
-       is_visible,superseded_at,implied_decision,supporting_review_id,rank,
-       NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
-  FROM identity_pending_candidate
-UNION ALL
-SELECT 'actionable',review_id,NULL,NULL,NULL,low_class_gid,high_class_gid,
-       NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
-  FROM identity_pending_candidate
- WHERE implied_decision IS NULL AND is_visible=1 AND rank=1
-   AND superseded_at IS NULL
+SELECT review.review_id,review.review_type,review.source_gid,review.candidate_gid,
+       NULL,NULL,NULL
+  FROM selected_review AS review
+  JOIN review_scoreable_terminals AS source ON source.gid=review.source_gid
+ WHERE review.review_type='winner'
+   AND NOT EXISTS (
+     SELECT 1 FROM json_each(review.choices_json) AS choice
+      WHERE json_type(choice.value)<>'integer'
+         OR NOT EXISTS (
+           SELECT 1 FROM review_scoreable_terminals
+            WHERE gid=CAST(choice.value AS INTEGER))
+   );
 SQL
 }
