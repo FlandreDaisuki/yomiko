@@ -6094,6 +6094,9 @@ test_variant_reconciliation_projection_is_idempotent_and_converges() {
 test_variant_scoring_sweep_batches_and_rejects_stale_revision() {
 	command -v sqlite3 >/dev/null || return 0
 	local claim_json output active_revision new_revision
+	# Claim the next sweep batch before its evaluations, even if the clock
+	# crosses a second between the two queue writes.
+	local sweep_priority=$((VARIANTS_POLICY_WORK_PRIORITY + 1))
 	prepare_variant_runtime_test scoring-sweep || return 1
 	active_revision="$(db_query "SELECT id FROM variant_policy_revisions WHERE is_active=1;")" || return 1
 	db_write "WITH RECURSIVE sequence(value) AS (
@@ -6104,7 +6107,7 @@ test_variant_scoring_sweep_batches_and_rejects_stale_revision() {
 	INSERT INTO variant_groups(source_gid,desired_rating,is_active)
 	  SELECT gid,11,1 FROM galleries WHERE gid BETWEEN 1001 AND 1101;
 	INSERT INTO variant_jobs(job_type,priority,status,target_policy_revision_id)
-	  VALUES('policy_scoring_sweep',500,'queued',${active_revision});" || return 1
+	  VALUES('policy_scoring_sweep',${sweep_priority},'queued',${active_revision});" || return 1
 
 	claim_json="$(variants_worker_claim_job sweep-worker)" || return 1
 	output="$(variants_worker_handle_policy_scoring_sweep "${claim_json}" sweep-worker)" || return 1
@@ -6115,6 +6118,7 @@ test_variant_scoring_sweep_batches_and_rejects_stale_revision() {
 	    - (SELECT MIN(id)-1 FROM variant_groups)
 	  FROM variant_jobs WHERE job_type='policy_scoring_sweep';")" || return 1
 	claim_json="$(variants_worker_claim_job sweep-worker)" || return 1
+	assert_eq policy_scoring_sweep "$(jq -r '.job_type' <<<"${claim_json}")" || return 1
 	output="$(variants_worker_handle_policy_scoring_sweep "${claim_json}" sweep-worker)" || return 1
 	jq -e '.status=="completed" and .processed_groups==1' <<<"${output}" >/dev/null || return 1
 	assert_eq '101|completed' "$(db_query "SELECT
