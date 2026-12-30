@@ -60,10 +60,10 @@ variants_current_gid() {
   printf '%s\n' "${current_gid}"
 }
 
-# Prepare revision data once for a candidate decision. The second pass must
-# read the new membership and reviews, but it can use the same GIDs and links.
+# Select the revision inputs once. Candidate decisions reuse the same
+# components after the membership change. Publication already has them.
 variants_identity_revision_sql() {
-  local scope="$1" projection=reconcile revision_source=revision_projection candidate_sql
+  local scope="$1" seed_sql candidate_sql revision_source=revision_projection
   [[ "${scope}" != reuse ]] || return 0
 
   heredoc_print <<'SQL'
@@ -76,20 +76,80 @@ CREATE TEMP TABLE IF NOT EXISTS identity_reconcile_extra_gid(
 SQL
   case "${scope}" in
   candidate)
+    # The scope already includes the review, both sides of each related pair,
+    # confirmed members and their revision chains.
     if ! candidate_sql="$(<"${VARIANTS_IDENTITY_SQL_DIR}/candidate_scope.sql")" ||
       [[ -z "${candidate_sql}" ]]; then
       log_err "Cannot load the candidate identity scope."
       return 1
     fi
     printf '%s\n' "${candidate_sql}"
-    projection=resolve_identity
+    seed_sql='SELECT gid FROM identity_reconcile_scope_gid'
     ;;
-  global) ;;
+  global)
+    # All confirmed members and both endpoints of every pair are roots.
+    seed_sql="
+  SELECT member.gid
+    FROM gallery_variants AS member
+    JOIN variant_groups AS grouped
+      ON grouped.id=member.group_id AND grouped.identity_active=1
+   WHERE member.membership_state='confirmed'
+  UNION
+  SELECT grouped.source_gid
+    FROM variant_reviews AS review
+    JOIN variant_groups AS grouped ON grouped.id=review.group_id
+   WHERE review.review_type IN ('candidate_identity','winner')
+  UNION
+  SELECT candidate_gid FROM variant_reviews WHERE review_type='candidate_identity'
+  UNION
+  SELECT low_gid FROM gallery_identity_pairs
+  UNION
+  SELECT high_gid FROM gallery_identity_pairs
+  UNION
+  SELECT CAST(choice.value AS INTEGER)
+    FROM variant_reviews AS review
+    JOIN json_each(review.choices_json) AS choice
+   WHERE review.review_type='winner' AND json_type(choice.value)='integer'
+  UNION
+  SELECT gid FROM identity_reconcile_extra_gid"
+    ;;
+  winner)
+    # Resolve checks the selected GID and the choices under the writer gate.
+    # The identity conflict checks in that statement need empty input tables.
+    heredoc_print <<'SQL'
+DROP TABLE IF EXISTS temp.identity_pending_candidate;
+DROP TABLE IF EXISTS temp.identity_gid_class;
+CREATE TEMP TABLE identity_pending_candidate(
+  review_id INTEGER, group_id INTEGER, low_class_gid INTEGER,
+  high_class_gid INTEGER, implied_decision TEXT,
+  supporting_review_id INTEGER
+);
+CREATE TEMP TABLE identity_gid_class(
+  gid INTEGER PRIMARY KEY, class_gid INTEGER NOT NULL,
+  active_group_id INTEGER, class_size INTEGER NOT NULL
+);
+SQL
+    seed_sql="
+  WITH selected_review AS (
+    SELECT grouped.source_gid,review.candidate_gid,review.review_type,review.choices_json
+      FROM variant_reviews AS review
+      JOIN variant_groups AS grouped ON grouped.id=review.group_id
+     WHERE review.id=:review_id AND review.status='pending' AND review.superseded_at IS NULL
+  )
+  SELECT source_gid FROM selected_review
+  UNION
+  SELECT candidate_gid FROM selected_review
+  UNION
+  SELECT CAST(choice.value AS INTEGER)
+    FROM selected_review AS review
+    JOIN json_each(review.choices_json) AS choice
+   WHERE review.review_type='winner' AND json_type(choice.value)='integer'
+  UNION SELECT :canonical_gid WHERE :canonical_gid>0"
+    ;;
   publish) revision_source=variant_publish_revision_projection ;;
   *) return 2 ;;
   esac
 
-  # Both passes look up terminals by GID. A ready terminal has revision_gid=terminal_gid.
   heredoc_print <<'SQL'
 CREATE TEMP TABLE identity_revision_projection(
   revision_gid INTEGER PRIMARY KEY,
@@ -101,7 +161,8 @@ CREATE TEMP TABLE identity_revision_projection(
 INSERT INTO identity_revision_projection(revision_gid,terminal_gid,component_gid,ready,is_terminal)
 SQL
   if [[ "${scope}" != publish ]]; then
-    variants_revision_projection_sql "${projection}" || return
+    printf 'WITH RECURSIVE revision_seed(gid) AS MATERIALIZED (\n%s\n),\n' "${seed_sql}"
+    variants_revision_projection_sql chain || return
   fi
   heredoc_print <<SQL
 SELECT revision_gid,terminal_gid,component_gid,ready,is_terminal FROM ${revision_source};
@@ -259,39 +320,6 @@ variants_identity_reconcile_sql() {
     fi
     printf '%s\n' "${sql}"
   done
-}
-
-# Winner decisions change canonical state but not identity classes or class-pair
-# evidence. Build only the reviewed source and winner-choice revision components
-# while still checking their current terminal under the writer gate.
-variants_winner_review_projection_sql() {
-  cat <<'SQL'
-DROP VIEW IF EXISTS temp.identity_scoreable_revision_terminals;
-DROP TABLE IF EXISTS temp.identity_revision_projection;
-DROP TABLE IF EXISTS temp.identity_pending_candidate;
-DROP TABLE IF EXISTS temp.identity_gid_class;
-CREATE TEMP TABLE identity_revision_projection AS
-SQL
-  variants_revision_projection_sql resolve
-  cat <<'SQL'
-SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
-       is_terminal,blocked_reason,component_gids,edge_provenance
-  FROM revision_projection;
-CREATE TEMP VIEW identity_scoreable_revision_terminals AS
-SELECT revision_gid,terminal_gid AS gid,terminal_gid,component_gid,
-       component_size,component_gids,edge_provenance,is_terminal
-  FROM identity_revision_projection
- WHERE ready=1 AND is_terminal=1;
-CREATE TEMP TABLE identity_pending_candidate(
-  review_id INTEGER, group_id INTEGER, low_class_gid INTEGER,
-  high_class_gid INTEGER, implied_decision TEXT,
-  supporting_review_id INTEGER
-);
-CREATE TEMP TABLE identity_gid_class(
-  gid INTEGER PRIMARY KEY, class_gid INTEGER NOT NULL,
-  active_group_id INTEGER, class_size INTEGER NOT NULL
-);
-SQL
 }
 
 # Persist feedback, create or reactivate its identity owner, seed the source as
@@ -1054,7 +1082,7 @@ variants_list_resolve_gid() {
   db_query \
     ".parameter set :gid ${gid}" \
     ".parameter set :requested_gids $(db_parameter_text "[${gid}]")" \
-    "$(variants_revision_projection_sql list)
+    "$(variants_requested_revisions_sql)
      SELECT COALESCE((SELECT terminal_gid
                         FROM revision_projection
                        WHERE revision_gid=:gid AND ready=1), :gid);"
@@ -1139,7 +1167,7 @@ variants_list_json() {
     ".parameter set :relevant_gids $(db_parameter_text "${relevant_gids}")" \
     ".parameter set :requested_gids $(db_parameter_text "${requested_gids}")" \
     "CREATE TEMP TABLE list_revision_projection AS
-       $(variants_revision_projection_sql list)
+       $(variants_requested_revisions_sql)
        SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
               is_terminal,blocked_reason,component_gids
          FROM revision_projection;
@@ -1593,7 +1621,8 @@ variants_validate_review_id() {
 # Seed the revision projection from pending reviews. Keep all derived
 # membership and visibility data in the read connection.
 variants_pending_reviews_json() {
-  local committed_archive_gids='[]'
+  local committed_archive_gids='[]' revision_sql
+  revision_sql="$(variants_pending_review_revisions_sql)" || return
 
   if declare -F variants_retention_committed_archive_gids_json >/dev/null 2>&1; then
     committed_archive_gids="$(variants_retention_committed_archive_gids_json)" || return
@@ -1602,7 +1631,7 @@ variants_pending_reviews_json() {
   db_query \
     ".parameter set :committed_archive_gids $(db_parameter_text "${committed_archive_gids}")" \
     'BEGIN;' \
-    "$(variants_actionable_reviews_sql review)" \
+    "$(variants_actionable_reviews_sql "${revision_sql}")" \
     "SELECT json_object(
        'actionable_count',COUNT(*),
        'reviews',COALESCE(json_group_array(json(review_json)),json('[]')))
@@ -1791,7 +1820,7 @@ variants_resolve_review() {
   decision_sql="$(db_parameter_text "${decision_sql}")"
   canonical_gid="${canonical_gid:-0}"
   if [[ "${decision}" == winner ]]; then
-    identity_prepare_sql="$(variants_winner_review_projection_sql)" || return
+    identity_prepare_sql="$(variants_identity_revision_sql winner)" || return
     identity_finish_sql=""
   else
     # Candidate decisions change identity evidence and membership, but not

@@ -247,6 +247,21 @@ variants_retention_recover_archive_staging() {
   printf '%s\n' "${commit_count}"
 }
 
+# The group and its confirmed members own the archive and its predecessors.
+variants_retention_revisions_sql() {
+  heredoc_print <<'SQL'
+WITH RECURSIVE revision_seed(gid) AS MATERIALIZED (
+  SELECT source_gid FROM variant_groups
+   WHERE id IN (SELECT group_id FROM variant_retention_target_group)
+  UNION
+  SELECT gid FROM gallery_variants
+   WHERE group_id IN (SELECT group_id FROM variant_retention_target_group)
+     AND membership_state='confirmed'
+),
+SQL
+  variants_revision_projection_sql chain
+}
+
 # Emit the archive-source CTEs over a caller-supplied target-seeded revision
 # projection. These rows preserve migration 028's predecessor fallback and
 # blocked-component behavior without expanding its global view.
@@ -337,7 +352,7 @@ variants_retention_archive_source_snapshot() {
   db_query \
     "${target_sql}" \
     ".parameter set :eligible_only ${eligible_only}" \
-    "$(variants_revision_projection_sql retention),
+    "$(variants_retention_revisions_sql),
      $(variants_retention_archive_source_ctes_sql)
        SELECT grouped.id || char(9) || grouped.canonical_gid || char(9) ||
             COALESCE(archive_source.archive_gid,'') || char(9) ||

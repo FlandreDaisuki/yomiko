@@ -33,7 +33,7 @@ source "${ROOT}/lib/variant_retention.sh"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf -- "${TMP_DIR}"' EXIT
 TIMEFORMAT='%3R %3U %3S'
-REVISION_SQL="$(variants_revision_projection_sql review)"
+REVISION_SQL="$(variants_pending_review_revisions_sql)"
 cat >"${TMP_DIR}/mock-yomiko" <<'MOCK'
 #!/usr/bin/env bash
 cat -- "${YOMIKO_BENCH_CLI_FILE}"

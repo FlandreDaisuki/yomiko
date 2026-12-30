@@ -82,8 +82,8 @@ The cookie jar is created and kept at mode `0600`, including when curl updates
 an existing jar.
 
 `lib/common.sh` defines shared shell helpers such as API-mode-aware `log` and `log_err`.
-`lib/variant_projection.sh` defines the shared target-seeded revision and review
-SQL emitters; callers source `lib/common.sh` first for the text heredoc helper.
+Load `lib/common.sh` before `lib/variant_projection.sh` to use the shared
+SQL for revision checks and actionable reviews.
 
 ## Main Entrypoints
 
@@ -900,12 +900,18 @@ returns one row per gallery. The identity views use the component GID and
 the scoreable terminal flag for each endpoint. A pending candidate review
 affects its original owner and the active groups of both endpoints.
 
-For a limited request, `lib/variant_projection.sh` starts with the GIDs for
-that operation. It follows matching GID and token pairs in both directions.
-Only `parent` and `current` connect revisions. Each identity link starts a
-separate revision walk. All modes use the same checks for the selected
-components. Evaluation evidence keeps both relations when they connect
-the same two GIDs.
+Each operation defines its initial GIDs in `revision_seed(gid)`. Keep the
+selection rules with the operation. Status and list share the query that
+reads `:requested_gids`. Publication and candidate decisions use their
+existing scope tables.
+
+`variants_revision_projection_sql` follows matching GIDs and tokens in both
+directions. Only `parent` and `current` connect revisions. The `chain` option
+follows these links. The `identity` option also starts separate revision
+chains for related pairs and confirmed members of active groups. Both
+options use the same component checks. See
+[ADR-0007](./adr/0007-read-only-review-and-bounded-variant-evaluation.md)
+for the evaluation rules and the available output fields.
 
 For operational inspection, the compact queue query is:
 

@@ -763,13 +763,16 @@ metrics_emit_payload() {
   # character and collapses the empty fields in rows such as
   # `schema_version\t''\t''\t''\tvalue`.
   local metrics_separator=$'\x1f'
-  local rows metrics_query
+  local rows metrics_query revision_sql
+  # Gallery status includes every terminal in the scrape transaction.
+  revision_sql="WITH RECURSIVE revision_seed(gid) AS (SELECT gid FROM galleries),
+    $(variants_revision_projection_sql chain)" || return 1
   metrics_query="$(metrics_sql)
 COMMIT;"
   if ! rows="$(db_query \
     '.mode list' ".separator ${metrics_separator}" '.headers off' \
     'BEGIN;' \
-    "$(variants_actionable_reviews_sql metrics)" \
+    "$(variants_actionable_reviews_sql "${revision_sql}")" \
     "${metrics_query}")"; then
     return 1
   fi

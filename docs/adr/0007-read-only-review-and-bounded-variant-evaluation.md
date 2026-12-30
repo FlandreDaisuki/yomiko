@@ -128,27 +128,32 @@ boundaries and do not become global reconciliation owners.
 
 ### Share one exact, bounded uploader-revision projection
 
-`variants_revision_projection_sql` in `lib/variant_projection.sh` is the shared SQL
-emitter for evaluation, review, retention, status, list, and metrics. Each
-mode preserves the authoritative uploader-revision-chain rules from ADR-0005
-and the canonical projection names from ADR-0006. Status and list modes receive
-an explicit set of GIDs. Metrics mode reads all GIDs from `galleries` in the
-same transaction that counts the galleries and the review cards.
+Each caller supplies `WITH RECURSIVE` and `revision_seed(gid)` before it calls
+`variants_revision_projection_sql`. The shared query applies the revision
+rules in ADR-0005 and uses the names in ADR-0006. Use the `chain` option
+when the caller supplies all necessary GIDs.
 
-The evaluator builds its seed set in two bounded phases:
+- Status and list use the requested GIDs. Metrics reads all GIDs from
+  `galleries` in the transaction that counts galleries and review cards.
+- Publication uses `variant_publish_scope_gid`. Candidate decisions use
+  `identity_reconcile_scope_gid` for both passes of reconciliation.
+- Global reconciliation already includes all pair endpoints and confirmed
+  members of active groups.
+- Winner decisions check the source, the choices and the selected GID
+  under the writer gate.
 
-1. Preliminary seeds contain the target group's source GID, confirmed members,
-   and any pending canonical-selection review's source and integer choice
-   GIDs.
-2. After traversing those uploader revision chains, the final seed set adds
-   relevant pending `candidate_identity` review owner and candidate endpoints,
-   canonical-selection review evidence, endpoints of related
-   `gallery_identity_pairs`, and confirmed members of active same-book classes
-   that touch the preliminary result.
+Evaluation and the pending queue use the `identity` option. An identity
+link starts a separate revision chain. It cannot combine two components.
+Evaluation uses the same steps for the input and the check before commit.
 
-Review owners are not filtered by `identity_active`. Pending evidence owned by
-an inactive group can still block an active same-book class. Unrelated review
-backlogs do not become traversal roots.
+1. Start with the source GID and confirmed members of the target group.
+   Include integer choices from pending winner reviews that are still current.
+2. From these initial chains, follow identity pairs and pending candidate
+   reviews. Find reviews by candidate GID, owner source GID or confirmed
+   member GID. Also check candidates at the other end of an identity pair.
+   Include both endpoints of each matching review, even for an inactive owner.
+3. Follow confirmed members of active groups from any chain. Only the
+   initial chains can start a search for pairs or reviews.
 
 Recursive expansion reads the `galleries` base table directly:
 
@@ -164,11 +169,12 @@ Recursive expansion reads the `galleries` base table directly:
   missing references, token mismatches, cycles, branches, multiple terminals,
   incomplete scope, and incomplete scoring inputs.
 
-Each projected row retains `component_gids` and ordered `edge_provenance`.
-Those values remain part of evaluation's input and uploader-revision
-fingerprints. The projection is therefore not a direct-`current_gid`
-shortcut: it retains complete component validation and stale-input detection
-while limiting recursive work to components reachable from the bounded seeds.
+All callers get the same terminal and validation results for a component.
+The default `summary` option skips JSON aggregation. The `members` option
+adds the ordered GIDs in `component_gids`. The `evidence` option also
+includes ordered `edge_provenance`. Evaluation uses both arrays in its
+input and revision fingerprints. Keep both relations when `parent` and
+`current` connect the same two GIDs.
 
 Evaluation constructs the input snapshot before taking the writer gate and
 rebuilds the same bounded projection inside `BEGIN IMMEDIATE` for commit-time
@@ -241,18 +247,17 @@ projection globally once per eligible group. With a large eligible set, that
 repeated global traversal consumed the worker's CPU budget before it could
 durably claim queued work, causing lease starvation.
 
-The retention helpers therefore take the eligible group IDs as an explicit
-target set. A single pre-lock snapshot seeds the shared `retention` revision
-projection only from those groups and derives the archive-source rows in the
-same connection. Its semantic invariants remain those of the old projection:
+Before it takes the archive lock, retention reads each target group's
+source GID and confirmed members. These members include the canonical GID
+when the group has one. Retention follows their revision chains and selects
+the archive sources on the same connection. The archive rules still apply.
 
-- a committed archive on the current terminal wins;
-- a safe committed predecessor may remain the `archive_gid` while the
-  terminal is being acquired;
-- a blocked revision component preserves its confirmed-member archive fallback
-  rather than being treated as an absent target; and
-- `archive_gid` and `file_path` remain exact-GID facts, with nullable archive
-  output when no safe source exists.
+- Use the committed archive of the current terminal first.
+- During acquisition of the terminal archive, a safe predecessor archive
+  can supply the `archive_gid`.
+- If a component is blocked, keep the archive of its confirmed member.
+- Keep `archive_gid` and `file_path` with the exact GID. Return null archive
+  fields if there is no safe source.
 
 The worker uses this bounded snapshot for startup self-heal and scheduled
 recovery. Recovery treats the first snapshot only as a lock target. After
@@ -271,7 +276,7 @@ above.
 
 ### Build the review queue in temporary tables (updated 2026-12-30)
 
-Review mode starts with the source and candidate GIDs from pending reviews.
+The queue starts with the source and candidate GIDs from pending reviews.
 It also uses the integer GIDs in `choices_json` for eligible winner reviews.
 It follows revision links and includes related confirmed members of active
 identity groups and related identity pairs.

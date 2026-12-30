@@ -42,6 +42,63 @@ variants_score_members_json() {
     'include "variant_scoring"; score_variant_members($normalized)' <<<"${input}"
 }
 
+# The score and the commit guard must use the same revision evidence.
+# A pending review can block a group through either endpoint, a confirmed
+# member of its owner, or a pair that touches the candidate. Inactive owners
+# still count. Pair links already include the owner if it is a pair endpoint.
+variants_evaluation_revisions_sql() {
+  local review_walk
+  heredoc_print <<'SQL'
+WITH RECURSIVE
+revision_seed(gid) AS MATERIALIZED (
+  SELECT source_gid FROM variant_groups WHERE id=:group_id
+  UNION
+  SELECT gid FROM gallery_variants
+   WHERE group_id=:group_id AND membership_state='confirmed'
+  UNION
+  SELECT CAST(choice.value AS INTEGER)
+    FROM variant_reviews AS review
+    JOIN json_each(review.choices_json) AS choice
+   WHERE review.group_id=:group_id AND review.review_type='winner'
+     AND review.status='pending' AND review.superseded_at IS NULL
+     AND json_type(choice.value)='integer'
+),
+-- Read both endpoints by review ID after the index lookups below.
+review_endpoints(review_id,gid) AS (
+  SELECT review.id,CASE side.role WHEN 'source' THEN owner.source_gid ELSE review.candidate_gid END
+    FROM variant_reviews AS review
+    JOIN variant_groups AS owner ON owner.id=review.group_id
+    CROSS JOIN (SELECT 'source' AS role UNION ALL SELECT 'candidate') AS side
+),
+SQL
+
+  # Start each lookup with the current GID. A group can have many unrelated
+  # pending reviews. Keep this join order so SQLite can use both indexes.
+  review_walk="
+  SELECT endpoint.gid,endpoint.gid,1
+    FROM revision_walk AS walk
+    CROSS JOIN review_endpoints AS endpoint
+   WHERE walk.phase=0 AND endpoint.review_id IN (
+     SELECT review.id
+       FROM (
+         SELECT walk.gid AS gid
+         UNION ALL SELECT low_gid FROM gallery_identity_pairs WHERE high_gid=walk.gid
+         UNION ALL SELECT high_gid FROM gallery_identity_pairs WHERE low_gid=walk.gid
+       ) AS candidate
+       CROSS JOIN variant_reviews AS review ON review.candidate_gid=candidate.gid
+      WHERE review.review_type='candidate_identity' AND review.status='pending'
+     UNION ALL
+     SELECT review.id
+       FROM (
+         SELECT id FROM variant_groups WHERE source_gid=walk.gid
+         UNION ALL SELECT group_id FROM gallery_variants
+          WHERE gid=walk.gid AND membership_state='confirmed'
+       ) AS owner
+       CROSS JOIN variant_reviews AS review ON review.group_id=owner.id
+      WHERE review.review_type='candidate_identity' AND review.status='pending'
+   )"
+  variants_revision_projection_sql identity evidence "${review_walk}"
+}
 variants_evaluate_group() {
   # shellcheck disable=SC2034 # inherited dynamically by db_write
   local YOMIKO_DB_COMPONENT=variant_worker
@@ -95,7 +152,7 @@ variants_evaluate_group() {
   variants_policy_load_active >/dev/null || return "${VARIANTS_EVALUATION_CONFIGURATION_STATUS}"
 
   input_json="$(db_query ".parameter init" ".parameter set :group_id ${group_id}" \
-    "$(variants_revision_projection_sql)
+    "$(variants_evaluation_revisions_sql)
      SELECT json_object(
        'policy', json(policy.policy_json),
        'policy_revision_id', policy.id,
@@ -197,7 +254,7 @@ variants_evaluate_group() {
     ".parameter set :expected_source_gid ${expected_source_gid}" \
     "BEGIN IMMEDIATE;
      CREATE TEMP TABLE variant_evaluation_revision_projection AS
-       $(variants_revision_projection_sql)
+       $(variants_evaluation_revisions_sql)
        SELECT * FROM revision_projection;
      CREATE TEMP TABLE variant_evaluation_scoreable_revision_terminals AS
        SELECT revision_gid, terminal_gid AS gid, terminal_gid, component_gid, component_size,

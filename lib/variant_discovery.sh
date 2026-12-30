@@ -873,6 +873,22 @@ variants_discovery_publish_scope_sql() {
 SQL
 }
 
+# Publication uses the scope prepared in the current writer transaction.
+variants_publish_revisions_sql() {
+  heredoc_print <<'SQL'
+CREATE TEMP TABLE variant_publish_revision_projection AS
+WITH RECURSIVE revision_seed(gid) AS MATERIALIZED (
+  SELECT requested.gid FROM variant_publish_scope_gid AS requested
+   WHERE EXISTS (SELECT 1 FROM galleries AS gallery WHERE gallery.gid=requested.gid)
+),
+SQL
+  variants_revision_projection_sql chain members || return
+  heredoc_print <<'SQL'
+SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
+       is_terminal,blocked_reason,component_gids FROM revision_projection;
+SQL
+}
+
 # Publish a completed discovery snapshot and finish its leased job atomically.
 variants_discovery_publish() {
   local run_id="$1" job_id="$2" group_id="$3" owner="$4"
@@ -899,7 +915,7 @@ variants_discovery_publish() {
   fi
 
   scope_sql="$(variants_discovery_publish_scope_sql)" || return
-  revision_sql="$(variants_revision_projection_sql status_publish)" || return
+  revision_sql="$(variants_publish_revisions_sql)" || return
 
   db_write \
     ".parameter set :run_id ${run_id}" \
@@ -911,11 +927,7 @@ variants_discovery_publish() {
     "BEGIN IMMEDIATE;" \
     "${sql[prepare]}" \
     "${scope_sql}" \
-    "CREATE TEMP TABLE variant_publish_revision_projection AS
-     ${revision_sql}
-     SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
-            is_terminal,blocked_reason,component_gids
-       FROM revision_projection;" \
+    "${revision_sql}" \
     "${sql[check_projection]}" \
     "${reconcile_sql}" \
     "${sql[publish_candidates]}" \

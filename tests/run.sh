@@ -1127,23 +1127,64 @@ test_revision_component_projections_migrate_from_schema_032() {
 		FROM variant_identity_group_review_state WHERE review_state='candidate_pending';")" || return 1
 	review_id="$(db_query 'SELECT review_id FROM variant_identity_actionable_review;')" || return 1
 	assert_eq '11,12,21' "$(db_query ".parameter set :review_id ${review_id}" \
-		"$(variants_revision_projection_sql resolve)
-		 SELECT group_concat(revision_gid,',' ORDER BY revision_gid) FROM revision_projection;")" || return 1
+		"$(variants_identity_revision_sql candidate)" \
+		"SELECT group_concat(revision_gid,',' ORDER BY revision_gid) FROM identity_revision_projection;")" || return 1
 
 	# A request for the last revision includes the smaller predecessor.
 	# The reference from 21 must not add 21 to this request.
 	projection="$(db_query ".parameter set :group_id 1" \
-		"$(variants_revision_projection_sql evaluation)
+		"$(variants_evaluation_revisions_sql)
 		 SELECT revision_gid,component_gids,edge_provenance
 		   FROM revision_projection WHERE revision_gid=12;")" || return 1
 	assert_eq '12|[11,12]|[{"from_gid":11,"to_gid":12,"relation":"current"},{"from_gid":11,"to_gid":12,"relation":"parent"}]' \
 		"${projection}" || return 1
 	status_rows="$(db_query ".parameter set :requested_gids $(db_parameter_text '[12,32,42,52,61]')" \
-		"$(variants_revision_projection_sql status)
+		"$(variants_requested_revisions_sql)
 		 SELECT revision_gid,component_gid,component_size,terminal_gid,ready,is_terminal,
 		        blocked_reason,component_gids FROM revision_projection ORDER BY revision_gid;")" || return 1
 	assert_eq "$(db_query 'SELECT gid,component_gid,component_size,terminal_gid,ready,is_terminal,
 		blocked_reason,component_gids FROM revision_members WHERE gid<>21 ORDER BY gid;')" "${status_rows}"
+}
+
+test_variant_revision_scope_for_evaluation_and_retention() {
+	command -v sqlite3 >/dev/null || return 0
+	local projected_gids_sql="SELECT group_concat(revision_gid,',' ORDER BY revision_gid) FROM revision_projection;"
+	prepare_variant_runtime_test identity-revision-scope || return 1
+
+	db_write "WITH ids(gid) AS (VALUES (103),(104),(105),(106),(107),(108),(109),(110),(111),(112),(113))
+		INSERT INTO galleries(gid,token,title,tags,file_count,favorite_count,rating_count)
+		SELECT gid,'token-'||gid,'Gallery '||gid,json_array('language:chinese','other:tankoubon'),10,1,1
+		  FROM ids;
+		UPDATE galleries SET current_gid=101,current_token='token-101',file_path='old.7z' WHERE gid=112;
+		INSERT INTO variant_groups(id,source_gid,desired_rating,is_active,identity_active) VALUES
+			(1,101,11,1,1),(2,102,11,0,0),(3,103,11,1,1),(4,104,11,1,1),(7,107,11,1,1),(8,108,11,1,1);
+		INSERT INTO gallery_variants(group_id,gid,membership_state,decision_source,evidence_json)
+		SELECT id,source_gid,'confirmed','automatic','{}' FROM variant_groups;
+		INSERT INTO gallery_variants(group_id,gid,membership_state,decision_source,evidence_json) VALUES
+			(1,113,'confirmed','automatic','{}'),(2,101,'confirmed','automatic','{}'),
+			(3,110,'confirmed','automatic','{}');
+		WITH reviews(id,owner,gid,decision) AS (VALUES
+			(1,2,103,NULL),(2,4,101,NULL),(3,1,105,NULL),(4,7,106,NULL),(5,8,109,NULL),
+			(6,1,106,'different_book'),(7,1,108,'different_book'),(8,3,111,'different_book'))
+		INSERT INTO variant_reviews(id,review_type,group_id,candidate_gid,policy_revision_id,
+			matching_revision,evidence_json,choices_json,status,decision,resolved_at)
+		SELECT r.id,'candidate_identity',owner,gid,p.id,${VARIANTS_MATCHING_REVISION},
+		       '{}',json_array(g.source_gid,gid),
+		       CASE WHEN decision IS NULL THEN 'pending' ELSE 'resolved' END,
+		       decision,CASE WHEN decision IS NOT NULL THEN '2026-01-01T00:00:00Z' END
+		  FROM reviews r JOIN variant_groups g ON g.id=owner
+		  JOIN variant_policy_revisions p ON p.is_active=1;
+		INSERT INTO gallery_identity_pairs VALUES (101,106,6),(101,108,7),(103,111,8);" || return 1
+
+	# Inactive owner 102 links member 101 to 103 and its confirmed member 110.
+	# A pair to candidate 106 adds owner 107. A pair to owner 108 does not add
+	# its candidate 109. The walk cannot follow a second pair from 103 to 111.
+	assert_eq '101,102,103,104,105,106,107,108,110,112,113' \
+		"$(db_query '.parameter set :group_id 1' "$(variants_evaluation_revisions_sql) ${projected_gids_sql}")" || return 1
+
+	# Retention needs the group's members and their revision history only.
+	assert_eq '101,112,113' "$(db_query 'CREATE TEMP TABLE variant_retention_target_group(group_id INTEGER PRIMARY KEY);
+		INSERT INTO variant_retention_target_group VALUES (1);' "$(variants_retention_revisions_sql) ${projected_gids_sql}")"
 }
 
 test_discovery_revision_archive_vocabulary_migration_replaces_schema_27_views() {
@@ -3048,7 +3089,7 @@ test_variant_review_projection_preserves_revision_readiness_and_owner_precedence
 		  WHERE revision_gid IN (301,302,303,304,401,402,411,412,413,421,431)
 		  ORDER BY revision_gid;")" || return 1
 	review_projection="$(db_query_json \
-		"$(variants_revision_projection_sql review)
+		"$(variants_pending_review_revisions_sql evidence)
 		 SELECT * FROM revision_projection ORDER BY revision_gid;")" || return 1
 	assert_eq "$(jq -cS . <<<"${expected_projection}")" \
 		"$(jq -cS . <<<"${review_projection}")" || return 1
@@ -5524,10 +5565,7 @@ test_variant_discovery_scope_closes_alternating_identity_and_revision_edges() {
 		   (109,json_array(json_object('kind','search'))),(112,json_array(json_object('kind','search'))),
 		   (113,json_array(json_object('kind','seed'))),(114,json_array(json_object('kind','uploader_revision')));
 		 $(variants_discovery_publish_scope_sql)
-		 CREATE TEMP TABLE variant_publish_revision_projection AS
-		 $(variants_revision_projection_sql status_publish)
-		 SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
-		        is_terminal,blocked_reason,component_gids FROM revision_projection;
+		 $(variants_publish_revisions_sql)
 		 SELECT group_concat(gid, ',') FROM
 		   (SELECT gid FROM variant_publish_scope_gid ORDER BY gid);
 		 SELECT 'publish-only=' || COUNT(*) FROM (
@@ -5638,10 +5676,7 @@ test_variant_identity_publish_review_state_matches_global_projection() {
 		"BEGIN IMMEDIATE;
 		 CREATE TEMP TABLE variant_publish_scope_gid(gid INTEGER PRIMARY KEY);
 		 INSERT INTO variant_publish_scope_gid SELECT gid FROM galleries;
-		 CREATE TEMP TABLE variant_publish_revision_projection AS
-		 $(variants_revision_projection_sql status_publish)
-		 SELECT revision_gid,terminal_gid,component_gid,component_size,ready,
-		        is_terminal,blocked_reason,component_gids FROM revision_projection;
+		 $(variants_publish_revisions_sql)
 		 CREATE TEMP TABLE variant_publish_component_owner(
 		   component_gid INTEGER PRIMARY KEY,owner_group_id INTEGER NOT NULL);
 		 $(variants_identity_reconcile_sql publish)
@@ -8721,7 +8756,7 @@ test_metrics_gallery_totals_distinguish_rows_and_revision_terminals() {
 	command -v sqlite3 >/dev/null || return 0
 
 	local home_dir="${TEST_TMPDIR}/metrics-gallery-terminals-home"
-	local output status_sum gid_matches
+	local output status_sum gid_matches revision_sql
 	mkdir -p "${home_dir}/migrations" "${home_dir}/data" "${home_dir}/bin"
 	cp "${TEST_ROOT}"/migrations/*.sql "${home_dir}/migrations/"
 	HOME="${home_dir}"
@@ -8740,10 +8775,11 @@ test_metrics_gallery_totals_distinguish_rows_and_revision_terminals() {
 
 	# Numeric text tests affinity. typeof() alone only checks the stored value.
 	# Both the parent and current references point from 101 to 102.
+	revision_sql="$(variants_requested_revisions_sql)" || return 1
 	gid_matches="$(db_query \
 		".parameter set :requested_gids $(db_parameter_text '[101,102,103]')" \
-		"$(variants_actionable_reviews_sql metrics)" \
-		"$(variants_revision_projection_sql status)
+		"$(variants_actionable_reviews_sql "${revision_sql}")" \
+		"${revision_sql}
 		 SELECT (SELECT COUNT(*) FROM valid_edges
 		          WHERE from_gid='101' AND to_gid='102'),
 		        (SELECT COUNT(*) FROM review_scoreable_terminals WHERE gid='103');")" || return 1
@@ -10138,6 +10174,7 @@ run_test 'revision traversal indexes migrate from schema-029 and remain idempote
 run_test 'discovery retry counter migrates from schema-030 and remains idempotent' test_discovery_retry_counter_migrates_from_schema_030
 run_test 'pending candidate endpoint index migrates from schema-031' test_pending_candidate_endpoint_index_migrates_from_schema_031
 run_test 'revision components migrate from schema-032 with ordered evidence and group state' test_revision_component_projections_migrate_from_schema_032
+run_test 'variant revision scope for evaluation and retention follows only relevant links' test_variant_revision_scope_for_evaluation_and_retention
 run_test 'discovery revision archive vocabulary migration replaces schema-27 views' test_discovery_revision_archive_vocabulary_migration_replaces_schema_27_views
 run_test 'discovery revision archive policy migration retargets and recovers hashes' test_discovery_revision_archive_policy_migration_retargets_and_recovers_hashes
 run_test 'revision evidence vocabulary migration rewrites persisted JSON' test_revision_evidence_vocabulary_migration_rewrites_persisted_json

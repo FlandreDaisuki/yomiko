@@ -2,18 +2,32 @@
 
 # Source lib/common.sh first for heredoc_print.
 
-# Emit one statement. Only evaluation-family queries expand identity links
-# and include ordered edge evidence. All modes use the same revision rules.
+# The caller supplies WITH RECURSIVE and revision_seed(gid). Each seed starts
+# a revision chain. Identity links start new chains, never merge components.
+# Only the initial chains (phase 0) can follow pairs. An optional SELECT
+# from revision_walk can add roots as (gid,gid,1) for the calling operation.
 variants_revision_projection_sql() {
-  local projection_mode="${1:-evaluation}" evaluation_mode
-  case "${projection_mode}" in
-  status|status_publish|list|metrics) evaluation_mode=0 ;;
-  evaluation|reconcile|resolve|resolve_identity|review|retention) evaluation_mode=1 ;;
+  local walk="$1" detail="${2:-summary}" extra_roots="${3:-}"
+  local member_list='NULL' edge_list='NULL' edge_column=''
+
+  case "${walk}" in
+  chain|identity) ;;
   *) return 2 ;;
   esac
+  # Aggregate ordered JSON once per component, only for callers that use it.
+  case "${detail}" in
+  summary) ;;
+  members|evidence) member_list='json_group_array(gid ORDER BY gid)' ;;
+  *) return 2 ;;
+  esac
+  if [[ "${detail}" == evidence ]]; then
+    edge_list="json_group_array(json_object(
+           'from_gid',edge.from_gid,'to_gid',edge.to_gid,'relation',edge.relation)
+           ORDER BY edge.from_gid,edge.to_gid,edge.relation)
+           FILTER (WHERE edge.is_valid=1 AND edge.relation IN ('parent','current'))"
+    edge_column=",COALESCE(component.edge_provenance,'[]') AS edge_provenance"
+  fi
 
-  printf '%s\n' 'WITH RECURSIVE'
-  variants_revision_seed_sql "${projection_mode}"
   heredoc_print <<'SQL'
 revision_walk(root_gid,gid,phase) AS MATERIALIZED (
   SELECT gid,gid,0 FROM revision_seed WHERE gid IS NOT NULL
@@ -32,204 +46,20 @@ revision_walk(root_gid,gid,phase) AS MATERIALIZED (
       ON (source.parent_gid=target.gid AND source.parent_token=target.token)
       OR (source.current_gid=target.gid AND source.current_token=target.token)
 SQL
-  if ((evaluation_mode)); then
-    variants_revision_identity_walk_sql "${projection_mode}"
+  if [[ -n "${extra_roots}" ]]; then
+    printf '%s\n' '  UNION' "${extra_roots}"
   fi
-  variants_revision_components_sql "${evaluation_mode}"
-}
-
-# Use the same inputs for the queue's revision walk and both review reads.
-# Keep superseded candidates until we select the representative of each pair.
-variants_pending_review_inputs_sql() {
-  heredoc_print <<'SQL'
-selected_review AS MATERIALIZED (
-  SELECT review.id AS review_id,review.review_type,grouped.source_gid,
-         review.candidate_gid,review.choices_json,review.superseded_at,
-         grouped.identity_active AS owner_is_active
-    FROM variant_reviews AS review
-    JOIN variant_groups AS grouped ON grouped.id=review.group_id
-   WHERE review.status='pending'
-     AND (review.review_type='candidate_identity'
-       OR (review.review_type='winner' AND review.superseded_at IS NULL
-           AND grouped.identity_active=1 AND grouped.desired_rating=11))
-),
-SQL
-}
-
-variants_revision_seed_sql() {
-  local projection_mode="$1"
-  case "${projection_mode}" in
-  review) variants_pending_review_inputs_sql ;;
-  resolve|resolve_identity)
+  if [[ "${walk}" == identity ]]; then
     heredoc_print <<'SQL'
-selected_review AS MATERIALIZED (
-  SELECT grouped.source_gid,review.candidate_gid,review.review_type,review.choices_json
-    FROM variant_reviews AS review
-    JOIN variant_groups AS grouped ON grouped.id=review.group_id
-   WHERE review.status='pending'
-     AND review.id=:review_id AND review.superseded_at IS NULL
-),
-SQL
-    ;;
-  esac
-
-  printf '%s\n' 'revision_seed(gid) AS MATERIALIZED ('
-  case "${projection_mode}" in
-  metrics)
-    # Count all galleries in the same read transaction as the review cards.
-    printf '%s\n' '  SELECT gid FROM galleries'
-    ;;
-  status|list)
-    heredoc_print <<'SQL'
-  SELECT gallery.gid FROM json_each(:requested_gids) AS requested
-    JOIN galleries AS gallery ON gallery.gid=CAST(requested.value AS INTEGER)
-SQL
-    ;;
-  status_publish)
-    heredoc_print <<'SQL'
-  SELECT requested.gid FROM variant_publish_scope_gid AS requested
-   WHERE EXISTS (SELECT 1 FROM galleries AS gallery WHERE gallery.gid=requested.gid)
-SQL
-    ;;
-  evaluation)
-    heredoc_print <<'SQL'
-  SELECT source_gid FROM variant_groups WHERE id=:group_id
-  UNION
-  SELECT gid FROM gallery_variants
-   WHERE group_id=:group_id AND membership_state='confirmed'
-  UNION
-  SELECT CAST(choice.value AS INTEGER)
-    FROM variant_reviews AS review
-    JOIN json_each(review.choices_json) AS choice
-   WHERE review.group_id=:group_id AND review.review_type='winner'
-     AND review.status='pending' AND review.superseded_at IS NULL
-     AND json_type(choice.value)='integer'
-SQL
-    ;;
-  retention)
-    heredoc_print <<'SQL'
-  SELECT source_gid FROM variant_groups
-   WHERE id IN (SELECT group_id FROM variant_retention_target_group)
-  UNION
-  SELECT gid FROM gallery_variants
-   WHERE group_id IN (SELECT group_id FROM variant_retention_target_group)
-     AND membership_state='confirmed'
-SQL
-    ;;
-  reconcile)
-    heredoc_print <<'SQL'
-  SELECT member.gid
-    FROM gallery_variants AS member
-    JOIN variant_groups AS grouped
-      ON grouped.id=member.group_id AND grouped.identity_active=1
-   WHERE member.membership_state='confirmed'
-  UNION
-  SELECT grouped.source_gid
-    FROM variant_reviews AS review
-    JOIN variant_groups AS grouped ON grouped.id=review.group_id
-   WHERE review.review_type IN ('candidate_identity','winner')
-  UNION
-  SELECT candidate_gid FROM variant_reviews WHERE review_type='candidate_identity'
-  UNION
-  SELECT low_gid FROM gallery_identity_pairs
-  UNION
-  SELECT high_gid FROM gallery_identity_pairs
-  UNION
-  SELECT CAST(choice.value AS INTEGER)
-    FROM variant_reviews AS review
-    JOIN json_each(review.choices_json) AS choice
-   WHERE review.review_type='winner' AND json_type(choice.value)='integer'
-  UNION
-  SELECT gid FROM identity_reconcile_extra_gid
-SQL
-    ;;
-  review|resolve|resolve_identity)
-    heredoc_print <<'SQL'
-  SELECT source_gid FROM selected_review
-  UNION
-  SELECT candidate_gid FROM selected_review
-  UNION
-  SELECT CAST(choice.value AS INTEGER)
-    FROM selected_review AS review
-    JOIN json_each(review.choices_json) AS choice
-   WHERE review.review_type='winner' AND json_type(choice.value)='integer'
-SQL
-    if [[ "${projection_mode}" != review ]]; then
-      printf '%s\n' '  UNION SELECT :canonical_gid WHERE :canonical_gid>0'
-    fi
-    if [[ "${projection_mode}" == resolve_identity ]]; then
-      printf '%s\n' '  UNION SELECT gid FROM identity_reconcile_scope_gid'
-    fi
-    ;;
-  esac
-  printf '%s\n' '),'
-}
-
-# Each identity hop starts a new revision root. Only the original roots
-# (phase 0) can expand review and pair links. Both phases follow members.
-variants_revision_identity_walk_sql() {
-  local projection_mode="$1"
-  if [[ "${projection_mode}" == evaluation ]]; then
-    heredoc_print <<'SQL'
-  UNION
-  SELECT owner.source_gid,owner.source_gid,1
-    FROM revision_walk AS walk
-    JOIN variant_reviews AS review
-      ON review.review_type='candidate_identity'
-     AND review.status='pending'
-    JOIN variant_groups AS owner ON owner.id=review.group_id
-   WHERE walk.phase=0
-     AND (review.group_id=:group_id
-       OR owner.source_gid=walk.gid
-       OR review.candidate_gid=walk.gid
-       OR EXISTS (
-            SELECT 1 FROM gallery_variants AS reviewed_member
-             WHERE reviewed_member.group_id=review.group_id
-               AND reviewed_member.membership_state='confirmed'
-               AND reviewed_member.gid=walk.gid)
-       OR EXISTS (
-            SELECT 1 FROM gallery_identity_pairs AS pair
-             WHERE (pair.low_gid=walk.gid OR pair.high_gid=walk.gid)
-               AND (owner.source_gid IN (pair.low_gid,pair.high_gid)
-                 OR review.candidate_gid IN (pair.low_gid,pair.high_gid))))
-     AND owner.source_gid IS NOT NULL
-  UNION
-  SELECT review.candidate_gid,review.candidate_gid,1
-    FROM revision_walk AS walk
-    JOIN variant_reviews AS review
-      ON review.review_type='candidate_identity'
-     AND review.status='pending'
-   WHERE walk.phase=0
-     AND review.candidate_gid IS NOT NULL
-     AND (review.group_id=:group_id
-       OR EXISTS (
-            SELECT 1 FROM variant_groups AS owner
-             WHERE owner.id=review.group_id
-               AND owner.source_gid=walk.gid)
-       OR review.candidate_gid=walk.gid
-       OR EXISTS (
-            SELECT 1 FROM gallery_variants AS reviewed_member
-             WHERE reviewed_member.group_id=review.group_id
-               AND reviewed_member.membership_state='confirmed'
-               AND reviewed_member.gid=walk.gid)
-       OR EXISTS (
-            SELECT 1 FROM gallery_identity_pairs AS pair
-             WHERE (pair.low_gid=walk.gid OR pair.high_gid=walk.gid)
-               AND review.candidate_gid IN (pair.low_gid,pair.high_gid)))
-SQL
-  fi
-  heredoc_print <<'SQL'
   UNION
   SELECT pair.low_gid,pair.low_gid,1
     FROM revision_walk AS walk
-    JOIN gallery_identity_pairs AS pair
-      ON pair.low_gid=walk.gid OR pair.high_gid=walk.gid
+    JOIN gallery_identity_pairs AS pair ON pair.high_gid=walk.gid
    WHERE walk.phase=0
   UNION
   SELECT pair.high_gid,pair.high_gid,1
     FROM revision_walk AS walk
-    JOIN gallery_identity_pairs AS pair
-      ON pair.low_gid=walk.gid OR pair.high_gid=walk.gid
+    JOIN gallery_identity_pairs AS pair ON pair.low_gid=walk.gid
    WHERE walk.phase=0
   UNION
   SELECT member.gid,member.gid,1
@@ -244,13 +74,8 @@ SQL
       ON member.group_id=grouped.id
      AND member.membership_state='confirmed'
 SQL
-}
-
-# Each root covers one complete revision component. The lowest member
-# can be outside the seed set. Several roots can reach the same component.
-variants_revision_components_sql() {
-  local include_evidence="$1"
-  heredoc_print <<'SQL'
+  fi
+  heredoc_print <<SQL
 ),
 component_member AS MATERIALIZED (
   SELECT DISTINCT gid,CAST(MIN(gid) OVER (PARTITION BY root_gid) AS INTEGER) AS component_gid
@@ -291,7 +116,7 @@ component_stats AS MATERIALIZED (
   SELECT component_gid,COUNT(*) AS component_size,
          COUNT(*) FILTER (WHERE outgoing_count=0) AS terminal_count,
          CAST(MIN(gid) FILTER (WHERE outgoing_count=0) AS INTEGER) AS terminal_gid,
-         json_group_array(gid ORDER BY gid) AS component_gids,
+         ${member_list} AS component_gids,
          MAX(parent_count>1 OR current_count>1) AS has_branch,
          MAX(gid IN (SELECT start_gid FROM cycle_reach WHERE start_gid=gid)) AS has_cycle
     FROM member_outgoing
@@ -303,18 +128,7 @@ component_relations AS MATERIALIZED (
          MAX(edge.blocked_reason='reference_incomplete') AS missing_reference,
          MAX(edge.blocked_reason IS NOT NULL) AS broken,
          MAX(edge.relation='first' AND edge.is_valid=1 AND target.gid IS NULL) AS first_outside,
-SQL
-  if ((include_evidence)); then
-    heredoc_print <<'SQL'
-         json_group_array(json_object(
-           'from_gid',edge.from_gid,'to_gid',edge.to_gid,'relation',edge.relation)
-           ORDER BY edge.from_gid,edge.to_gid,edge.relation)
-           FILTER (WHERE edge.is_valid=1 AND edge.relation IN ('parent','current')) AS edge_provenance
-SQL
-  else
-    printf '%s\n' '         NULL AS edge_provenance'
-  fi
-  heredoc_print <<'SQL'
+         ${edge_list} AS edge_provenance
     FROM relation_edges AS edge
     LEFT JOIN component_member AS target
       ON edge.relation='first' AND target.gid=edge.target_gid
@@ -349,23 +163,65 @@ revision_projection AS MATERIALIZED (
          component.component_gid,component.component_size,
          component.blocked_reason IS NULL AS ready,
          CASE WHEN member.gid=component.terminal_gid THEN 1 ELSE 0 END AS is_terminal,
-         component.blocked_reason,component.component_gids
-SQL
-  if ((include_evidence)); then
-    printf '%s\n' "         ,COALESCE(component.edge_provenance,'[]') AS edge_provenance"
-  fi
-  heredoc_print <<'SQL'
+         component.blocked_reason,component.component_gids${edge_column}
     FROM component_member AS member
     JOIN component_classification AS component ON component.component_gid=member.component_gid
 )
 SQL
 }
 
-# Build one row per card in the caller's read transaction. The queue starts
-# from pending reviews. Metrics also needs every terminal for gallery status.
-variants_actionable_reviews_sql() {
-  local projection_mode="$1"
+# Gallery status, list and point lookups all start from validated GIDs.
+variants_requested_revisions_sql() {
   heredoc_print <<'SQL'
+WITH RECURSIVE revision_seed(gid) AS MATERIALIZED (
+  SELECT gallery.gid FROM json_each(:requested_gids) AS requested
+    JOIN galleries AS gallery ON gallery.gid=CAST(requested.value AS INTEGER)
+),
+SQL
+  variants_revision_projection_sql chain members
+}
+
+# Use the same inputs for the queue's revision walk and both review reads.
+# Keep superseded candidates until we select the representative of each pair.
+variants_pending_review_inputs_sql() {
+  heredoc_print <<'SQL'
+selected_review AS MATERIALIZED (
+  SELECT review.id AS review_id,review.review_type,grouped.source_gid,
+         review.candidate_gid,review.choices_json,review.superseded_at,
+         grouped.identity_active AS owner_is_active
+    FROM variant_reviews AS review
+    JOIN variant_groups AS grouped ON grouped.id=review.group_id
+   WHERE review.status='pending'
+     AND (review.review_type='candidate_identity'
+       OR (review.review_type='winner' AND review.superseded_at IS NULL
+           AND grouped.identity_active=1 AND grouped.desired_rating=11))
+),
+SQL
+}
+
+variants_pending_review_revisions_sql() {
+  printf '%s\n' 'WITH RECURSIVE'
+  variants_pending_review_inputs_sql
+  heredoc_print <<'SQL'
+revision_seed(gid) AS MATERIALIZED (
+  SELECT source_gid FROM selected_review
+  UNION
+  SELECT candidate_gid FROM selected_review
+  UNION
+  SELECT CAST(choice.value AS INTEGER)
+    FROM selected_review AS review
+    JOIN json_each(review.choices_json) AS choice
+   WHERE review.review_type='winner' AND json_type(choice.value)='integer'
+),
+SQL
+  variants_revision_projection_sql identity "${1:-summary}"
+}
+
+# The caller supplies a revision query for the current read transaction.
+# Materialize one row per card and keep membership for gallery status.
+variants_actionable_reviews_sql() {
+  local revision_sql="$1"
+  heredoc_print <<SQL
 CREATE TEMP TABLE review_revisions(
   revision_gid INTEGER PRIMARY KEY,
   terminal_gid INTEGER,
@@ -374,9 +230,7 @@ CREATE TEMP TABLE review_revisions(
   is_terminal INTEGER
 );
 INSERT INTO review_revisions(revision_gid,terminal_gid,component_gid,ready,is_terminal)
-SQL
-  variants_revision_projection_sql "${projection_mode}" || return
-  heredoc_print <<'SQL'
+${revision_sql}
 SELECT revision_gid,terminal_gid,component_gid,ready,is_terminal
   FROM revision_projection;
 

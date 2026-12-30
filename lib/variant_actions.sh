@@ -15,7 +15,7 @@ VARIANTS_CONFIGURATION_RETRY_SECONDS=86400
 variants_actions_archive_projection_sql() {
   cat <<SQL
 CREATE TEMP TABLE variant_action_revision_projection AS
-  $(variants_revision_projection_sql retention)
+  $(variants_retention_revisions_sql)
   SELECT * FROM revision_projection;
 CREATE TEMP TABLE variant_action_archive_source AS
   WITH $(variants_retention_archive_source_ctes_sql variant_action_revision_projection)

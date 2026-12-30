@@ -75,7 +75,7 @@ status_projection_rows() {
   requested_gids="${requested_gids%,}]"
   db_query \
     ".parameter set :requested_gids $(db_parameter_text "${requested_gids}")" \
-    "$(variants_revision_projection_sql status)
+    "$(variants_requested_revisions_sql)
      SELECT revision_gid || '|' || terminal_gid || '|' || component_gid || '|' ||
             component_size || '|' || ready || '|' || is_terminal || '|' ||
             COALESCE(blocked_reason,'')
